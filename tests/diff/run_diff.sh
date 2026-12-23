@@ -46,7 +46,7 @@ resolve_pawl_src() {
 }
 
 resolve_pawl_src
-if [ -d "$PAWL_SRC/.git" ]; then
+if git -C "$PAWL_SRC" rev-parse --verify HEAD >/dev/null 2>&1; then
   actual_commit="$(git -C "$PAWL_SRC" rev-parse HEAD)"
   if [ "$actual_commit" != "$ORACLE_COMMIT" ]; then
     echo "Pawl oracle commit mismatch: got $actual_commit want $ORACLE_COMMIT" >&2

@@ -35,8 +35,16 @@ jobs:
 
       - name: Install LLVM 18
         run: |
-          sudo apt-get update
-          sudo apt-get install -y llvm-18 clang-18 lld-18
+          # GitHub-hosted images can stall on a slow Azure Ubuntu mirror.
+          # Prefer the main archive and bound apt waits so the 20-minute job can finish.
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            echo 'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends llvm-18 clang-18 lld-18
           test -x /usr/lib/llvm-18/bin/llc-18
           test -x /usr/lib/llvm-18/bin/clang-18
           /usr/lib/llvm-18/bin/llc-18 --version
