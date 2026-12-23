@@ -1,0 +1,35 @@
+// Coarse IO effects. Results are scalars (GAP-15); payloads use &mut out-params.
+
+pub effect Fs {
+    op read(path: &str, out: &mut String) -> i32;
+    op write(path: &str, data: &str) -> bool;
+    op exists(path: &str) -> bool;
+    op is_file(path: &str) -> bool;
+    op mkdtemp(out: &mut String) -> bool;
+    op remove_tree(path: &str) -> bool;
+    op list_dir(path: &str, out: &mut Vec<String>) -> bool;
+    op realpath(path: &str, out: &mut String) -> bool;
+}
+
+pub effect Proc {
+    op run(argv: &Vec<String>, cwd: &str, timeout_s: i32, env: &Vec<String>, out: &mut String, err: &mut String) -> i32;
+}
+
+pub effect Git {
+    op show(root: &str, reference: &str, path: &str, out: &mut String) -> bool;
+    op run(root: &str, args: &Vec<String>, out: &mut String) -> i32;
+}
+
+pub effect Clock {
+    op today_days() -> i64;
+    op now_iso(out: &mut String) -> i32;
+}
+
+pub effect Env {
+    op get(name: &str, out: &mut String) -> bool;
+}
+
+pub effect Fail {
+    op config_error(msg: &str) -> i32;
+    op preflight(msg: &str) -> i32;
+}

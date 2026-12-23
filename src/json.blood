@@ -1,0 +1,492 @@
+// Flat parallel-array JSON DOM. Cursor lives in JsonSrc, never in effects.
+// kind: 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object
+
+mod strutil;
+
+pub struct JsonSrc {
+    bytes: Vec<u8>,
+    pos: usize,
+    len: usize,
+    depth: i32,
+    err: String,
+    ok: bool,
+}
+
+pub struct JsonDoc {
+    kind: Vec<i32>,
+    text: Vec<String>,
+    flag: Vec<i32>,
+    start: Vec<i32>,
+    count: Vec<i32>,
+    kids: Vec<i32>,
+    keys: Vec<String>,
+    root: i32,
+    ok: bool,
+    err: String,
+}
+
+pub fn src_new(input: &str) -> JsonSrc {
+    let src_bytes = input.as_bytes();
+    let mut bytes: Vec<u8> = Vec.new();
+    let mut i: usize = 0;
+    while i < src_bytes.len() {
+        bytes.push(src_bytes[i]);
+        i = i + 1;
+    }
+    JsonSrc {
+        bytes: bytes,
+        pos: 0,
+        len: src_bytes.len(),
+        depth: 0,
+        err: String.new(),
+        ok: true,
+    }
+}
+
+fn fail(s: &mut JsonSrc, msg: &str) {
+    if s.ok {
+        s.ok = false;
+        s.err = strutil.copy_str(msg);
+    }
+}
+
+fn peek(s: &mut JsonSrc) -> u8 {
+    if s.pos >= s.len { 0 } else { s.bytes[s.pos] }
+}
+
+fn advance(s: &mut JsonSrc) -> u8 {
+    if s.pos >= s.len {
+        return 0;
+    }
+    let b: u8 = s.bytes[s.pos];
+    s.pos = s.pos + 1;
+    b
+}
+
+fn skip_ws(s: &mut JsonSrc) {
+    while s.pos < s.len {
+        let b: u8 = s.bytes[s.pos];
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            s.pos = s.pos + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn add_node(doc: &mut JsonDoc, kind: i32, text: String, flag: i32) -> i32 {
+    let id: i32 = doc.kind.len() as i32;
+    doc.kind.push(kind);
+    doc.text.push(text);
+    doc.flag.push(flag);
+    doc.start.push(0);
+    doc.count.push(0);
+    id
+}
+
+fn parse_string_raw(s: &mut JsonSrc) -> String {
+    if advance(s) != 34 {
+        fail(s, "expected string");
+        return String.new();
+    }
+    let mut out: String = String.new();
+    while s.pos < s.len {
+        let b: u8 = advance(s);
+        if b == 34 {
+            return out;
+        }
+        if b == 92 {
+            if s.pos >= s.len {
+                fail(s, "unterminated escape");
+                return out;
+            }
+            let e: u8 = advance(s);
+            if e == 110 { out.push(10 as char); }
+            else if e == 116 { out.push(9 as char); }
+            else if e == 114 { out.push(13 as char); }
+            else if e == 34 { out.push(34 as char); }
+            else if e == 92 { out.push(92 as char); }
+            else if e == 47 { out.push(47 as char); }
+            else if e == 98 { out.push(8 as char); }
+            else if e == 102 { out.push(12 as char); }
+            else if e == 117 {
+                let mut v: i32 = 0;
+                let mut k: i32 = 0;
+                while k < 4 {
+                    if s.pos >= s.len {
+                        fail(s, "bad unicode escape");
+                        return out;
+                    }
+                    let h: u8 = advance(s);
+                    v = v * 16 + hex_val(h);
+                    k = k + 1;
+                }
+                if v < 128 {
+                    out.push(v as char);
+                } else {
+                    // Keep UTF-8 for common BMP: encode crudely as replacement if needed.
+                    out.push(63 as char);
+                }
+            } else {
+                fail(s, "bad escape");
+                return out;
+            }
+        } else if b < 32 {
+            fail(s, "control character in string");
+            return out;
+        } else {
+            out.push(b as char);
+        }
+    }
+    fail(s, "unterminated string");
+    out
+}
+
+fn hex_val(h: u8) -> i32 {
+    if h >= 48 && h <= 57 { (h - 48) as i32 }
+    else if h >= 97 && h <= 102 { (h - 87) as i32 }
+    else if h >= 65 && h <= 70 { (h - 55) as i32 }
+    else { 0 }
+}
+
+fn parse_number_raw(s: &mut JsonSrc) -> String {
+    let start: usize = s.pos;
+    if peek(s) == 45 {
+        advance(s);
+    }
+    if peek(s) == 48 {
+        advance(s);
+    } else if peek(s) >= 49 && peek(s) <= 57 {
+        while peek(s) >= 48 && peek(s) <= 57 {
+            advance(s);
+        }
+    } else {
+        fail(s, "bad number");
+        return String.new();
+    }
+    if peek(s) == 46 {
+        advance(s);
+        if !(peek(s) >= 48 && peek(s) <= 57) {
+            fail(s, "bad fraction");
+            return String.new();
+        }
+        while peek(s) >= 48 && peek(s) <= 57 {
+            advance(s);
+        }
+    }
+    if peek(s) == 101 || peek(s) == 69 {
+        advance(s);
+        if peek(s) == 43 || peek(s) == 45 {
+            advance(s);
+        }
+        if !(peek(s) >= 48 && peek(s) <= 57) {
+            fail(s, "bad exponent");
+            return String.new();
+        }
+        while peek(s) >= 48 && peek(s) <= 57 {
+            advance(s);
+        }
+    }
+    let mut out: String = String.new();
+    let mut i: usize = start;
+    while i < s.pos {
+        out.push(s.bytes[i] as char);
+        i = i + 1;
+    }
+    out
+}
+
+fn parse_value(s: &mut JsonSrc, doc: &mut JsonDoc) -> i32 {
+    skip_ws(s);
+    if !s.ok {
+        return 0;
+    }
+    if s.depth > 200 {
+        fail(s, "JSON nesting exceeds 200");
+        return 0;
+    }
+    let b: u8 = peek(s);
+    if b == 34 {
+        let t: String = parse_string_raw(s);
+        return add_node(doc, 3, t, 0);
+    }
+    if b == 123 {
+        return parse_object(s, doc);
+    }
+    if b == 91 {
+        return parse_array(s, doc);
+    }
+    if b == 116 {
+        if match_lit(s, "true") {
+            return add_node(doc, 1, String.new(), 1);
+        }
+        fail(s, "expected true");
+        return add_node(doc, 0, String.new(), 0);
+    }
+    if b == 102 {
+        if match_lit(s, "false") {
+            return add_node(doc, 1, String.new(), 0);
+        }
+        fail(s, "expected false");
+        return add_node(doc, 0, String.new(), 0);
+    }
+    if b == 110 {
+        if match_lit(s, "null") {
+            return add_node(doc, 0, String.new(), 0);
+        }
+        fail(s, "expected null");
+        return add_node(doc, 0, String.new(), 0);
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        let t: String = parse_number_raw(s);
+        return add_node(doc, 2, t, 0);
+    }
+    fail(s, "unexpected JSON token");
+    add_node(doc, 0, String.new(), 0)
+}
+
+fn match_lit(s: &mut JsonSrc, lit: &str) -> bool {
+    let bytes = lit.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if peek(s) != bytes[i] {
+            return false;
+        }
+        advance(s);
+        i = i + 1;
+    }
+    true
+}
+
+fn parse_array(s: &mut JsonSrc, doc: &mut JsonDoc) -> i32 {
+    advance(s); // [
+    s.depth = s.depth + 1;
+    let id: i32 = add_node(doc, 4, String.new(), 0);
+    skip_ws(s);
+    if peek(s) == 93 {
+        advance(s);
+        s.depth = s.depth - 1;
+        return id;
+    }
+    let mut tmp_kids: Vec<i32> = Vec.new();
+    let mut n: i32 = 0;
+    let mut more: bool = true;
+    while more && s.ok {
+        let child: i32 = parse_value(s, doc);
+        tmp_kids.push(child);
+        n = n + 1;
+        skip_ws(s);
+        if peek(s) == 44 {
+            advance(s);
+        } else if peek(s) == 93 {
+            advance(s);
+            more = false;
+        } else {
+            fail(s, "expected comma or ]");
+            more = false;
+        }
+    }
+    let start: i32 = doc.kids.len() as i32;
+    let mut ti: usize = 0;
+    while ti < tmp_kids.len() {
+        doc.kids.push(tmp_kids[ti]);
+        doc.keys.push(String.new());
+        ti = ti + 1;
+    }
+    doc.start[id as usize] = start;
+    doc.count[id as usize] = n;
+    s.depth = s.depth - 1;
+    id
+}
+
+fn parse_object(s: &mut JsonSrc, doc: &mut JsonDoc) -> i32 {
+    advance(s); // {
+    s.depth = s.depth + 1;
+    let id: i32 = add_node(doc, 5, String.new(), 0);
+    skip_ws(s);
+    if peek(s) == 125 {
+        advance(s);
+        s.depth = s.depth - 1;
+        return id;
+    }
+    let mut tmp_kids: Vec<i32> = Vec.new();
+    let mut tmp_keys: Vec<String> = Vec.new();
+    let mut n: i32 = 0;
+    let mut more: bool = true;
+    while more && s.ok {
+        skip_ws(s);
+        let key: String = parse_string_raw(s);
+        skip_ws(s);
+        if peek(s) != 58 {
+            fail(s, "expected colon");
+            more = false;
+        } else {
+            advance(s);
+            let child: i32 = parse_value(s, doc);
+            tmp_kids.push(child);
+            tmp_keys.push(key);
+            n = n + 1;
+            skip_ws(s);
+            if peek(s) == 44 {
+                advance(s);
+            } else if peek(s) == 125 {
+                advance(s);
+                more = false;
+            } else {
+                fail(s, "expected comma or }");
+                more = false;
+            }
+        }
+    }
+    let start: i32 = doc.kids.len() as i32;
+    let mut ti: usize = 0;
+    while ti < tmp_kids.len() {
+        doc.kids.push(tmp_kids[ti]);
+        doc.keys.push(strutil.copy_string(&tmp_keys[ti]));
+        ti = ti + 1;
+    }
+    doc.start[id as usize] = start;
+    doc.count[id as usize] = n;
+    s.depth = s.depth - 1;
+    id
+}
+
+pub fn parse(input: &str) -> JsonDoc {
+    let mut doc: JsonDoc = JsonDoc {
+        kind: Vec.new(),
+        text: Vec.new(),
+        flag: Vec.new(),
+        start: Vec.new(),
+        count: Vec.new(),
+        kids: Vec.new(),
+        keys: Vec.new(),
+        root: 0,
+        ok: true,
+        err: String.new(),
+    };
+    let mut s: JsonSrc = src_new(input);
+    let root: i32 = parse_value(&mut s, &mut doc);
+    skip_ws(&mut s);
+    if s.ok && s.pos != s.len {
+        fail(&mut s, "trailing data after JSON");
+    }
+    doc.root = root;
+    doc.ok = s.ok;
+    doc.err = s.err;
+    doc
+}
+
+pub fn kind_of(doc: &JsonDoc, id: i32) -> i32 {
+    if id < 0 || (id as usize) >= doc.kind.len() {
+        return 0 - 1;
+    }
+    doc.kind[id as usize]
+}
+
+pub fn text_of(doc: &JsonDoc, id: i32) -> String {
+    if id < 0 || (id as usize) >= doc.text.len() {
+        return String.new();
+    }
+    strutil.copy_string(&doc.text[id as usize])
+}
+
+pub fn flag_of(doc: &JsonDoc, id: i32) -> i32 {
+    if id < 0 || (id as usize) >= doc.flag.len() {
+        return 0;
+    }
+    doc.flag[id as usize]
+}
+
+pub fn count_of(doc: &JsonDoc, id: i32) -> i32 {
+    if id < 0 || (id as usize) >= doc.count.len() {
+        return 0;
+    }
+    doc.count[id as usize]
+}
+
+pub fn child_at(doc: &JsonDoc, id: i32, i: i32) -> i32 {
+    let start: i32 = doc.start[id as usize];
+    doc.kids[(start + i) as usize]
+}
+
+pub fn key_at(doc: &JsonDoc, id: i32, i: i32) -> String {
+    let start: i32 = doc.start[id as usize];
+    strutil.copy_string(&doc.keys[(start + i) as usize])
+}
+
+pub fn object_get(doc: &JsonDoc, id: i32, key: &str) -> i32 {
+    if kind_of(doc, id) != 5 {
+        return 0 - 1;
+    }
+    let n: i32 = count_of(doc, id);
+    let mut i: i32 = 0;
+    while i < n {
+        if str_eq(key_at(doc, id, i).as_str(), key) {
+            return child_at(doc, id, i);
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+pub fn as_i64(doc: &JsonDoc, id: i32) -> i64 {
+    strutil.parse_i64(text_of(doc, id).as_str())
+}
+
+pub fn as_f64(doc: &JsonDoc, id: i32) -> f64 {
+    strutil.parse_f64(text_of(doc, id).as_str())
+}
+
+pub fn is_string_list(doc: &JsonDoc, id: i32) -> bool {
+    if kind_of(doc, id) != 4 {
+        return false;
+    }
+    let n: i32 = count_of(doc, id);
+    let mut i: i32 = 0;
+    while i < n {
+        if kind_of(doc, child_at(doc, id, i)) != 3 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn string_list(doc: &JsonDoc, id: i32) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    if kind_of(doc, id) != 4 {
+        return out;
+    }
+    let n: i32 = count_of(doc, id);
+    let mut i: i32 = 0;
+    while i < n {
+        out.push(text_of(doc, child_at(doc, id, i)));
+        i = i + 1;
+    }
+    out
+}
+
+pub fn escape_into(out: &mut String, s: &str) {
+    out.push(34 as char);
+    out.push_str(strutil.json_escape(s).as_str());
+    out.push(34 as char);
+}
+
+pub fn debug_dump(doc: &JsonDoc) {
+    println_int(doc.keys.len() as i32);
+    println_int(doc.kids.len() as i32);
+    println_int(doc.start[0]);
+    let mut i: usize = 0;
+    while i < doc.keys.len() {
+        println_str(doc.keys[i].as_str());
+        i = i + 1;
+    }
+    i = 0;
+    while i < doc.start.len() {
+        print_str("start ");
+        println_int(doc.start[i]);
+        print_str("count ");
+        println_int(doc.count[i]);
+        i = i + 1;
+    }
+}

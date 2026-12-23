@@ -1,0 +1,347 @@
+mod strutil;
+mod glob;
+mod gitutil;
+mod contracts;
+mod baseline;
+mod config;
+mod tables;
+mod effects;
+mod sys;
+
+pub struct Finding {
+    rule: String,
+    severity: String,
+    path: String,
+    message: String,
+}
+
+pub struct GuardReport {
+    status: String,
+    error: String,
+    exit_code: i32,
+    base: String,
+    findings: Vec<Finding>,
+    notes: Vec<String>,
+    config_source: String,
+}
+
+fn add_finding(r: &mut GuardReport, rule: &str, severity: &str, path: &str, message: &str) {
+    r.findings.push(Finding {
+        rule: strutil.copy_str(rule),
+        severity: strutil.copy_str(severity),
+        path: strutil.copy_str(path),
+        message: strutil.copy_str(message),
+    });
+}
+
+fn root_relative(path: &str, pre: &str) -> String {
+    if pre.as_bytes().len() == 0 {
+        return strutil.copy_str(path);
+    }
+    if strutil.starts_with(path, pre) {
+        return strutil.substr(path, pre.as_bytes().len(), path.as_bytes().len());
+    }
+    String.new()
+}
+
+fn matches_path(path: &str, rel: &str, patterns: &Vec<String>) -> bool {
+    if rel.as_bytes().len() > 0 && glob.matches_any(rel, patterns) {
+        return true;
+    }
+    glob.matches_any(path, patterns)
+}
+
+fn split_diff(diff: &str, removed: &mut Vec<String>, added: &mut Vec<String>) {
+    let lines: Vec<String> = strutil.split_lines(diff);
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        if strutil.starts_with(line, "---") || strutil.starts_with(line, "+++") || strutil.starts_with(line, "@@") || strutil.starts_with(line, "diff ") || strutil.starts_with(line, "index ") {
+            i = i + 1;
+            continue;
+        }
+        if strutil.starts_with(line, "-") {
+            removed.push(strutil.substr(line, 1, line.as_bytes().len()));
+        } else if strutil.starts_with(line, "+") {
+            added.push(strutil.substr(line, 1, line.as_bytes().len()));
+        }
+        i = i + 1;
+    }
+}
+
+fn meaningful(lines: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let t: String = strutil.trim(lines[i].as_str());
+        if t.len() > 0 && !strutil.starts_with(t.as_str(), "#") && !strutil.starts_with(t.as_str(), "//") {
+            out.push(strutil.copy_string(&lines[i]));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn scan_added(added: &Vec<String>, needles: &Vec<String>, labels: &Vec<String>, hits: &mut Vec<String>) {
+    let mut text: String = String.new();
+    let mut i: usize = 0;
+    while i < added.len() {
+        if i > 0 { text.push(10 as char); }
+        text.push_str(added[i].as_str());
+        i = i + 1;
+    }
+    i = 0;
+    while i < needles.len() {
+        if strutil.contains(text.as_str(), needles[i].as_str()) {
+            hits.push(strutil.copy_string(&labels[i]));
+        }
+        i = i + 1;
+    }
+}
+
+fn find_hash(names: &Vec<String>, hashes: &Vec<String>, name: &str) -> String {
+    let mut i: usize = 0;
+    while i < names.len() {
+        if str_eq(names[i].as_str(), name) {
+            return strutil.copy_string(&hashes[i]);
+        }
+        i = i + 1;
+    }
+    String.new()
+}
+
+fn baseline_loosened(base_text: &str, head_text: &str, loosened: &mut Vec<String>, tightened: &mut Vec<String>) {
+    if head_text.as_bytes().len() == 0 {
+        loosened.push(strutil.copy_str("baseline file deleted"));
+        return;
+    }
+    if base_text.as_bytes().len() == 0 {
+        tightened.push(strutil.copy_str("baseline file added"));
+        return;
+    }
+    let old: baseline.Baseline = baseline.parse_baseline(base_text, "base baseline");
+    let new: baseline.Baseline = baseline.parse_baseline(head_text, "head baseline");
+    if !old.ok || !new.ok {
+        loosened.push(strutil.copy_str("baseline unreadable"));
+        return;
+    }
+    let mut i: usize = 0;
+    while i < old.suites.len() {
+        let idx: i32 = baseline.find_suite(&new, old.suites[i].name.as_str());
+        if idx < 0 {
+            let mut m: String = strutil.copy_string(&old.suites[i].name);
+            m.push_str(": suite removed from baseline");
+            loosened.push(m);
+            i = i + 1;
+            continue;
+        }
+        let cur_i: usize = idx as usize;
+        let mut k: usize = 0;
+        while k < new.suites[cur_i].failing_ids.len() {
+            if !strutil.vec_contains(&old.suites[i].failing_ids, new.suites[cur_i].failing_ids[k].as_str()) {
+                let mut m: String = strutil.copy_string(&old.suites[i].name);
+                m.push_str(": failing IDs added");
+                loosened.push(m);
+                break;
+            }
+            k = k + 1;
+        }
+        if new.suites[cur_i].collected < old.suites[i].collected {
+            loosened.push(strutil.copy_str("collected floor lowered"));
+        }
+        k = 0;
+        while k < old.suites[i].collected_ids.len() {
+            if !strutil.vec_contains(&new.suites[cur_i].collected_ids, old.suites[i].collected_ids[k].as_str()) {
+                loosened.push(strutil.copy_str("collected IDs removed"));
+                break;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+pub fn run_guard(cfg: &config.Config, base_ref: &str) -> GuardReport / {effects.Fs, effects.Git} {
+    let mut report: GuardReport = GuardReport {
+        status: strutil.copy_str("pass"),
+        error: String.new(),
+        exit_code: 0,
+        base: String.new(),
+        findings: Vec.new(),
+        notes: Vec.new(),
+        config_source: strutil.copy_string(&cfg.source),
+    };
+    let mut top: String = String.new();
+    if !gitutil.toplevel(cfg.root.as_str(), &mut top) {
+        report.status = strutil.copy_str("error");
+        report.error = strutil.copy_str("git rev-parse --show-toplevel failed");
+        report.exit_code = 2;
+        return report;
+    }
+    let mut pre: String = String.new();
+    gitutil.prefix(cfg.root.as_str(), &mut pre);
+    let mut mb: String = String.new();
+    if !gitutil.merge_base(cfg.root.as_str(), base_ref, &mut mb) {
+        report.status = strutil.copy_str("error");
+        report.error = strutil.copy_str("could not resolve base ref");
+        report.exit_code = 2;
+        return report;
+    }
+    report.base = strutil.copy_str(base_ref);
+    report.base.push_str(" (");
+    if mb.len() >= 12 {
+        report.base.push_str(strutil.substr(mb.as_str(), 0, 12).as_str());
+    } else {
+        report.base.push_str(mb.as_str());
+    }
+    report.base.push(41 as char);
+
+    let mut statuses: Vec<String> = Vec.new();
+    let mut paths: Vec<String> = Vec.new();
+    if !gitutil.changed_files(top.as_str(), mb.as_str(), &mut statuses, &mut paths) {
+        report.status = strutil.copy_str("error");
+        report.error = strutil.copy_str("git diff failed");
+        report.exit_code = 2;
+        return report;
+    }
+
+    let mut i: usize = 0;
+    while i < paths.len() {
+        let path: String = strutil.copy_string(&paths[i]);
+        let status: String = strutil.copy_string(&statuses[i]);
+        let rel: String = root_relative(path.as_str(), pre.as_str());
+        let mut head_text: String = String.new();
+        let mut head_path: String = strutil.join_slash(top.as_str(), path.as_str());
+        let head_exists: bool = perform effects.Fs.exists(head_path.as_str());
+        if head_exists {
+            perform effects.Fs.read(head_path.as_str(), &mut head_text);
+        }
+        let mut base_text: String = String.new();
+        let mut has_base: bool = false;
+        if !str_eq(status.as_str(), "A") {
+            has_base = gitutil.show(top.as_str(), mb.as_str(), path.as_str(), &mut base_text);
+        }
+        let mut diff: String = String.new();
+        let mut removed: Vec<String> = Vec.new();
+        let mut added: Vec<String> = Vec.new();
+        if str_eq(status.as_str(), "A") {
+            added = strutil.split_lines(head_text.as_str());
+        } else {
+            gitutil.diff_text(top.as_str(), mb.as_str(), path.as_str(), &mut diff);
+            split_diff(diff.as_str(), &mut removed, &mut added);
+        }
+
+        // contracts: pattern files and marked docstrings
+        let in_contract: bool = matches_path(path.as_str(), rel.as_str(), &cfg.contracts);
+        if in_contract {
+            add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), "normative contract changed");
+        }
+        if strutil.ends_with(path.as_str(), ".py") {
+            let mut bn: Vec<String> = Vec.new();
+            let mut bh: Vec<String> = Vec.new();
+            let mut hn: Vec<String> = Vec.new();
+            let mut hh: Vec<String> = Vec.new();
+            if has_base { contracts.contract_docstrings(base_text.as_str(), &mut bn, &mut bh); }
+            if head_exists { contracts.contract_docstrings(head_text.as_str(), &mut hn, &mut hh); }
+            let mut k: usize = 0;
+            while k < bn.len() {
+                let after: String = find_hash(&hn, &hh, bn[k].as_str());
+                if after.len() == 0 {
+                    let mut msg: String = strutil.copy_str("contract docstring ");
+                    msg.push_str(bn[k].as_str());
+                    msg.push_str(" removed");
+                    add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), msg.as_str());
+                } else if !str_eq(after.as_str(), bh[k].as_str()) {
+                    let mut msg: String = strutil.copy_str("contract docstring ");
+                    msg.push_str(bn[k].as_str());
+                    msg.push_str(" changed");
+                    add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), msg.as_str());
+                }
+                k = k + 1;
+            }
+            k = 0;
+            while k < hn.len() {
+                let before: String = find_hash(&bn, &bh, hn[k].as_str());
+                if before.len() == 0 {
+                    let mut msg: String = strutil.copy_str("contract docstring ");
+                    msg.push_str(hn[k].as_str());
+                    msg.push_str(" added");
+                    add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), msg.as_str());
+                }
+                k = k + 1;
+            }
+        }
+
+        if str_eq(rel.as_str(), cfg.baseline.as_str()) {
+            let mut loosened: Vec<String> = Vec.new();
+            let mut tightened: Vec<String> = Vec.new();
+            let bt: String = if has_base { strutil.copy_string(&base_text) } else { String.new() };
+            let ht: String = if head_exists { strutil.copy_string(&head_text) } else { String.new() };
+            baseline_loosened(bt.as_str(), ht.as_str(), &mut loosened, &mut tightened);
+            let mut k: usize = 0;
+            while k < loosened.len() {
+                add_finding(&mut report, "BASELINE_LOOSENED", "block", path.as_str(), loosened[k].as_str());
+                k = k + 1;
+            }
+            k = 0;
+            while k < tightened.len() {
+                add_finding(&mut report, "BASELINE_TIGHTENED", "info", path.as_str(), tightened[k].as_str());
+                k = k + 1;
+            }
+            if loosened.len() > 0 {
+                add_finding(&mut report, "PROTECTED_CHANGED", "block", path.as_str(), "baseline changed: loosened or unrecognized change");
+            } else {
+                add_finding(&mut report, "PROTECTED_CHANGED", "info", path.as_str(), "baseline changed: tightening only");
+            }
+            i = i + 1;
+            continue;
+        }
+        if str_eq(rel.as_str(), cfg.debt_log.as_str()) {
+            let gone: Vec<String> = meaningful(&removed);
+            if gone.len() > 0 {
+                add_finding(&mut report, "DEBT_LOG_REWRITTEN", "block", path.as_str(), "the debt log is append-only");
+            } else {
+                add_finding(&mut report, "DEBT_LOG_CHANGED", "info", path.as_str(), "debt log updated");
+            }
+            i = i + 1;
+            continue;
+        }
+        if matches_path(path.as_str(), rel.as_str(), &cfg.protected) {
+            add_finding(&mut report, "PROTECTED_CHANGED", "block", path.as_str(), "protected gate file changed");
+        }
+        let is_test: bool = matches_path(path.as_str(), rel.as_str(), &cfg.tests);
+        if is_test {
+            if str_eq(status.as_str(), "D") {
+                add_finding(&mut report, "TEST_DELETED", "block", path.as_str(), "test file deleted");
+                i = i + 1;
+                continue;
+            }
+            let gone: Vec<String> = meaningful(&removed);
+            if gone.len() > 0 {
+                add_finding(&mut report, "TEST_MODIFIED", "block", path.as_str(), "existing test line(s) changed or removed");
+            }
+            let needles: Vec<String> = tables.skip_needles();
+            let labels: Vec<String> = tables.skip_labels();
+            let mut hits: Vec<String> = Vec.new();
+            scan_added(&added, &needles, &labels, &mut hits);
+            let mut k: usize = 0;
+            while k < hits.len() {
+                let mut msg: String = strutil.copy_str("added ");
+                msg.push_str(hits[k].as_str());
+                add_finding(&mut report, "SKIP_ADDED", "block", path.as_str(), msg.as_str());
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    let mut fi: usize = 0;
+    while fi < report.findings.len() {
+        if str_eq(report.findings[fi].severity.as_str(), "block") {
+            report.status = strutil.copy_str("fail");
+            report.exit_code = 1;
+        }
+        fi = fi + 1;
+    }
+    report
+}

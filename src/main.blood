@@ -1,0 +1,39 @@
+mod sys;
+mod strutil;
+mod effects;
+mod handlers_real;
+mod json;
+mod toml_lite;
+mod junit;
+mod glob;
+mod sha256;
+mod regex_lite;
+mod config;
+mod baseline;
+mod adapters_pytest;
+mod metrics;
+mod preflight;
+mod check;
+mod gitutil;
+mod contracts;
+mod tables;
+mod guard;
+mod report;
+mod cli;
+
+fn main() -> i32 {
+    let mut code: i32 = 2;
+    with handlers_real.RealFs {} handle {
+        with handlers_real.RealProc {} handle {
+            with handlers_real.RealGit {} handle {
+                with handlers_real.RealClock {} handle {
+                    with handlers_real.RealEnv {} handle {
+                        code = cli.run();
+                    }
+                }
+            }
+        }
+    }
+    sys.exit_now(code);
+    code
+}

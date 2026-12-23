@@ -1,0 +1,123 @@
+mod sys;
+mod strutil;
+mod effects;
+
+deep handler RealFs for effects.Fs {
+    op read(path, out) {
+        *out = String.new();
+        if !file_exists(path) {
+            resume(1)
+        } else {
+            let content: &str = file_read_to_string(path);
+            *out = strutil.copy_str(content);
+            resume(0)
+        }
+    }
+    op write(path, data) {
+        resume(file_write_string(path, data))
+    }
+    op exists(path) {
+        resume(file_exists(path))
+    }
+    op is_file(path) {
+        resume(sys.is_regular_file(path) || (file_exists(path) && !sys.is_dir(path) && !sys.is_symlink(path)))
+    }
+    op mkdtemp(out) {
+        let p: String = sys.mkdtemp_pawl();
+        if p.len() == 0 {
+            resume(false)
+        } else {
+            *out = p;
+            resume(true)
+        }
+    }
+    op remove_tree(path) {
+        resume(sys.remove_tree(path))
+    }
+    op list_dir(path, out) {
+        resume(sys.read_dir(path, out))
+    }
+    op realpath(path, out) {
+        *out = sys.realpath_string(path);
+        resume(out.len() > 0)
+    }
+}
+
+deep handler RealProc for effects.Proc {
+    op run(argv, cwd, timeout_s, env, out, err) {
+        resume(sys.run_argv(argv, cwd, timeout_s, env, out, err))
+    }
+}
+
+deep handler RealGit for effects.Git {
+    op show(root, reference, path, out) {
+        let mut argv: Vec<String> = Vec.new();
+        argv.push(strutil.copy_str("git"));
+        argv.push(strutil.copy_str("show"));
+        let mut spec: String = strutil.copy_str(reference);
+        spec.push(58 as char);
+        spec.push_str(path);
+        argv.push(spec);
+        let mut err: String = String.new();
+        let empty: Vec<String> = Vec.new();
+        let code: i32 = sys.run_argv(&argv, root, 60, &empty, out, &mut err);
+        resume(code == 0)
+    }
+    op run(root, args, out) {
+        let mut argv: Vec<String> = Vec.new();
+        argv.push(strutil.copy_str("git"));
+        let mut i: usize = 0;
+        while i < args.len() {
+            argv.push(strutil.copy_string(&args[i]));
+            i = i + 1;
+        }
+        let mut err: String = String.new();
+        let empty: Vec<String> = Vec.new();
+        resume(sys.run_argv(&argv, root, 60, &empty, out, &mut err))
+    }
+}
+
+deep handler RealClock for effects.Clock {
+    op today_days() {
+        resume(sys.today_days())
+    }
+    op now_iso(out) {
+        *out = sys.utc_iso_now();
+        resume(0)
+    }
+}
+
+deep handler RealEnv for effects.Env {
+    op get(name, out) {
+        // Minimal env lookup via /usr/bin/printenv through spawn would recurse.
+        // Read from a well-known subset using a tiny C getenv bridge in sys if needed.
+        // Fallback: spawn printenv with argv, no shell.
+        let mut argv: Vec<String> = Vec.new();
+        argv.push(strutil.copy_str("printenv"));
+        argv.push(strutil.copy_str(name));
+        let mut err: String = String.new();
+        let empty: Vec<String> = Vec.new();
+        let code: i32 = sys.run_argv(&argv, "", 5, &empty, out, &mut err);
+        if code == 0 {
+            *out = strutil.trim(out.as_str());
+            resume(true)
+        } else {
+            *out = String.new();
+            resume(false)
+        }
+    }
+}
+
+deep handler StopFail for effects.Fail {
+    return(x) { x }
+    op config_error(msg) {
+        print_str("error: ");
+        println_str(msg);
+        2
+    }
+    op preflight(msg) {
+        print_str("error: ");
+        println_str(msg);
+        3
+    }
+}

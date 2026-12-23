@@ -1,0 +1,593 @@
+// Unsafe POSIX FFI: C strings, process spawn, temp dirs, directory listing, clock.
+// No shell is involved; argv is passed to execvp.
+
+bridge "C" libc {
+    fn malloc(size: usize) -> *mut u8;
+    fn free(ptr: *mut u8) -> ();
+    fn strlen(s: *const u8) -> usize;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn fork() -> i32;
+    fn dup2(old: i32, new: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn execvp(file: *const u8, argv: *mut *mut u8) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn _exit(code: i32) -> ();
+    fn read(fd: i32, buf: *mut u8, n: usize) -> i64;
+    fn chdir(path: *const u8) -> i32;
+    fn mkdtemp(template: *mut u8) -> *mut u8;
+    fn mkstemp(template: *mut u8) -> i32;
+    fn opendir(path: *const u8) -> *mut u8;
+    fn readdir(dir: *mut u8) -> *mut u8;
+    fn closedir(dir: *mut u8) -> i32;
+    fn lstat(path: *const u8, buf: *mut u8) -> i32;
+    fn time(t: *mut i64) -> i64;
+    fn poll(fds: *mut u8, nfds: u64, timeout: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn getcwd(buf: *mut u8, size: usize) -> *mut u8;
+    fn realpath(path: *const u8, resolved: *mut u8) -> *mut u8;
+    fn unlink(path: *const u8) -> i32;
+    fn rmdir(path: *const u8) -> i32;
+    fn setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32;
+    fn clock_gettime(clk: i32, ts: *mut u8) -> i32;
+}
+
+pub fn exit_now(code: i32) {
+    libc._exit(code);
+}
+
+pub fn cstr(s: &str) -> *mut u8 {
+    let bytes = s.as_bytes();
+    let n: usize = bytes.len();
+    let p: *mut u8 = libc.malloc(n + 1);
+    let mut i: usize = 0;
+    while i < n {
+        let dst: *mut u8 = @unsafe { ((p as usize) + i) as *mut u8 };
+        @unsafe { *dst = bytes[i]; }
+        i = i + 1;
+    }
+    let z: *mut u8 = @unsafe { ((p as usize) + n) as *mut u8 };
+    @unsafe { *z = 0; }
+    p
+}
+
+pub fn cstr_free(p: *mut u8) {
+    libc.free(p);
+}
+
+fn load_i32(p: *mut u8, off: usize) -> i32 {
+    @unsafe { *((p as usize + off) as *mut i32) }
+}
+
+fn store_i32(p: *mut u8, off: usize, v: i32) {
+    let dst: *mut i32 = @unsafe { ((p as usize) + off) as *mut i32 };
+    @unsafe { *dst = v; }
+}
+
+fn load_i16(p: *mut u8, off: usize) -> i32 {
+    let v: i32 = @unsafe { *((p as usize + off) as *mut i32) };
+    v
+}
+
+fn ptr_at_u8(p: *mut u8, off: usize) -> *mut u8 {
+    @unsafe { ((p as usize) + off) as *mut u8 }
+}
+
+pub fn now_seconds() -> i64 {
+    libc.time(0 as *mut i64)
+}
+
+pub fn now_millis() -> i64 {
+    let ts: *mut u8 = libc.malloc(16);
+    libc.clock_gettime(0, ts);
+    let sec: i64 = @unsafe { *(ts as *mut i64) };
+    let nsec: i64 = @unsafe { *((ts as usize + 8) as *mut i64) };
+    libc.free(ts);
+    sec * 1000 + nsec / 1000000
+}
+
+pub fn today_days() -> i64 {
+    now_seconds() / 86400
+}
+
+pub fn getcwd_string() -> String {
+    let buf: *mut u8 = libc.malloc(4096);
+    let r: *mut u8 = libc.getcwd(buf, 4096);
+    let mut out: String = String.new();
+    if (@unsafe { r as usize }) != 0 {
+        out = cstr_to_string(buf);
+    }
+    libc.free(buf);
+    out
+}
+
+pub fn realpath_string(path: &str) -> String {
+    let c: *mut u8 = cstr(path);
+    let buf: *mut u8 = libc.malloc(4096);
+    let r: *mut u8 = libc.realpath(c as *const u8, buf);
+    libc.free(c);
+    let mut out: String = String.new();
+    if (@unsafe { r as usize }) != 0 {
+        out = cstr_to_string(buf);
+    } else {
+        out = strutil_copy(path);
+    }
+    libc.free(buf);
+    out
+}
+
+fn strutil_copy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        out.push(bytes[i] as char);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn cstr_to_string(p: *mut u8) -> String {
+    let n: usize = libc.strlen(p as *const u8);
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < n {
+        let b: u8 = @unsafe { *((p as usize + i) as *mut u8) };
+        out.push(b as char);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn mkdtemp_pawl() -> String {
+    let tmpl: *mut u8 = cstr("/tmp/pawl-blood-XXXXXX");
+    let r: *mut u8 = libc.mkdtemp(tmpl);
+    let mut out: String = String.new();
+    if (@unsafe { r as usize }) != 0 {
+        out = cstr_to_string(tmpl);
+    }
+    libc.free(tmpl);
+    out
+}
+
+pub fn mkstemp_pawl(out_path: &mut String) -> i32 {
+    let tmpl: *mut u8 = cstr("/tmp/pawl-blood-XXXXXX");
+    let fd: i32 = libc.mkstemp(tmpl);
+    if fd >= 0 {
+        *out_path = cstr_to_string(tmpl);
+    }
+    libc.free(tmpl);
+    fd
+}
+
+// Linux x86-64 stat: st_nlink at 16 (u64), st_mode at 24 (u32).
+pub fn lstat_mode(path: &str) -> i32 {
+    let c: *mut u8 = cstr(path);
+    let buf: *mut u8 = libc.malloc(144);
+    let rc: i32 = libc.lstat(c as *const u8, buf);
+    libc.free(c);
+    if rc != 0 {
+        libc.free(buf);
+        return 0 - 1;
+    }
+    let mode: i32 = load_i32(buf, 24);
+    libc.free(buf);
+    mode
+}
+
+pub fn lstat_nlink(path: &str) -> i64 {
+    let c: *mut u8 = cstr(path);
+    let buf: *mut u8 = libc.malloc(144);
+    let rc: i32 = libc.lstat(c as *const u8, buf);
+    libc.free(c);
+    if rc != 0 {
+        libc.free(buf);
+        return 0 - 1;
+    }
+    let n: i64 = @unsafe { *((buf as usize + 16) as *mut i64) };
+    libc.free(buf);
+    n
+}
+
+pub fn is_regular_file(path: &str) -> bool {
+    let mode: i32 = lstat_mode(path);
+    if mode < 0 {
+        return false;
+    }
+    (mode & 61440) == 32768
+}
+
+pub fn is_symlink(path: &str) -> bool {
+    let mode: i32 = lstat_mode(path);
+    if mode < 0 {
+        return false;
+    }
+    (mode & 61440) == 40960
+}
+
+pub fn is_dir(path: &str) -> bool {
+    let mode: i32 = lstat_mode(path);
+    if mode < 0 {
+        return false;
+    }
+    (mode & 61440) == 16384
+}
+
+pub fn read_dir(path: &str, names: &mut Vec<String>) -> bool {
+    let c: *mut u8 = cstr(path);
+    let dir: *mut u8 = libc.opendir(c as *const u8);
+    libc.free(c);
+    if (@unsafe { dir as usize }) == 0 {
+        return false;
+    }
+    let mut more: bool = true;
+    while more {
+        let ent: *mut u8 = libc.readdir(dir);
+        if (@unsafe { ent as usize }) == 0 {
+            more = false;
+        } else {
+            let name_ptr: *mut u8 = ptr_at_u8(ent, 19);
+            let name: String = cstr_to_string(name_ptr);
+            if !str_eq(name.as_str(), ".") && !str_eq(name.as_str(), "..") {
+                names.push(name);
+            }
+        }
+    }
+    libc.closedir(dir);
+    true
+}
+
+fn append_fd(dst: &mut String, fd: i32) -> i32 {
+    let buf: *mut u8 = libc.malloc(4096);
+    let n: i64 = libc.read(fd, buf, 4096);
+    if n > 0 {
+        let mut i: i64 = 0;
+        while i < n {
+            let b: u8 = @unsafe { *((buf as usize + (i as usize)) as *mut u8) };
+            dst.push(b as char);
+            i = i + 1;
+        }
+    }
+    libc.free(buf);
+    n as i32
+}
+
+fn set_nonblock(fd: i32) {
+    let flags: i32 = libc.fcntl(fd, 3, 0);
+    libc.fcntl(fd, 4, flags | 2048);
+}
+
+fn write_pollfd(base: *mut u8, idx: usize, fd: i32, events: i32) {
+    let off: usize = idx * 8;
+    store_i32(base, off, fd);
+    store_i32(base, off + 4, events);
+}
+
+fn poll_revents(base: *mut u8, idx: usize) -> i32 {
+    let off: usize = idx * 8;
+    let packed: i32 = load_i32(base, off + 4);
+    (packed / 65536) % 65536
+}
+
+// Returns exit code. 124 = timeout, 127 = not found / exec failed.
+// env_pairs are "KEY=VALUE" strings applied in the child.
+pub fn run_argv(
+    argv: &Vec<String>,
+    cwd: &str,
+    timeout_s: i32,
+    env_pairs: &Vec<String>,
+    out: &mut String,
+    err: &mut String
+) -> i32 {
+    *out = String.new();
+    *err = String.new();
+    if argv.len() == 0 {
+        return 127;
+    }
+    let pipe_out: *mut u8 = libc.malloc(8);
+    let pipe_err: *mut u8 = libc.malloc(8);
+    if libc.pipe2(pipe_out as *mut i32, 524288) != 0 {
+        libc.free(pipe_out);
+        libc.free(pipe_err);
+        return 127;
+    }
+    if libc.pipe2(pipe_err as *mut i32, 524288) != 0 {
+        libc.close(load_i32(pipe_out, 0));
+        libc.close(load_i32(pipe_out, 4));
+        libc.free(pipe_out);
+        libc.free(pipe_err);
+        return 127;
+    }
+    let pid: i32 = libc.fork();
+    if pid < 0 {
+        return 127;
+    }
+    if pid == 0 {
+        libc.setpgid(0, 0);
+        let out_r: i32 = load_i32(pipe_out, 0);
+        let out_w: i32 = load_i32(pipe_out, 4);
+        let err_r: i32 = load_i32(pipe_err, 0);
+        let err_w: i32 = load_i32(pipe_err, 4);
+        libc.close(out_r);
+        libc.close(err_r);
+        libc.dup2(out_w, 1);
+        libc.dup2(err_w, 2);
+        libc.close(out_w);
+        libc.close(err_w);
+        if cwd.as_bytes().len() > 0 {
+            let cc: *mut u8 = cstr(cwd);
+            libc.chdir(cc as *const u8);
+            libc.free(cc);
+        }
+        let mut ei: usize = 0;
+        while ei < env_pairs.len() {
+            let pair = env_pairs[ei].as_str();
+            let bytes = pair.as_bytes();
+            let mut eq: usize = 0;
+            let mut found: bool = false;
+            while eq < bytes.len() {
+                if bytes[eq] == 61 {
+                    found = true;
+                    break;
+                }
+                eq = eq + 1;
+            }
+            if found {
+                let mut name: String = String.new();
+                let mut k: usize = 0;
+                while k < eq {
+                    name.push(bytes[k] as char);
+                    k = k + 1;
+                }
+                let mut val: String = String.new();
+                k = eq + 1;
+                while k < bytes.len() {
+                    val.push(bytes[k] as char);
+                    k = k + 1;
+                }
+                let cn: *mut u8 = cstr(name.as_str());
+                let cv: *mut u8 = cstr(val.as_str());
+                libc.setenv(cn as *const u8, cv as *const u8, 1);
+                libc.free(cn);
+                libc.free(cv);
+            }
+            ei = ei + 1;
+        }
+        let argc: usize = argv.len();
+        let argv_p: *mut *mut u8 = libc.malloc((argc + 1) * 8) as *mut *mut u8;
+        let mut ai: usize = 0;
+        while ai < argc {
+            let cs: *mut u8 = cstr(argv[ai].as_str());
+            let slot: *mut *mut u8 = @unsafe { ((argv_p as usize) + ai * 8) as *mut *mut u8 };
+            @unsafe { *slot = cs; }
+            ai = ai + 1;
+        }
+        let last: *mut *mut u8 = @unsafe { ((argv_p as usize) + argc * 8) as *mut *mut u8 };
+        @unsafe { *last = 0 as *mut u8; }
+        let file: *mut u8 = cstr(argv[0].as_str());
+        libc.execvp(file as *const u8, argv_p);
+        libc._exit(127);
+        return 127;
+    }
+    libc.setpgid(pid, pid);
+    let out_r: i32 = load_i32(pipe_out, 0);
+    let out_w: i32 = load_i32(pipe_out, 4);
+    let err_r: i32 = load_i32(pipe_err, 0);
+    let err_w: i32 = load_i32(pipe_err, 4);
+    libc.close(out_w);
+    libc.close(err_w);
+    set_nonblock(out_r);
+    set_nonblock(err_r);
+    let start: i64 = now_millis();
+    let limit_ms: i64 = if timeout_s <= 0 { 3600000 } else { (timeout_s as i64) * 1000 };
+    let mut out_open: bool = true;
+    let mut err_open: bool = true;
+    let mut timed_out: bool = false;
+    let pfds: *mut u8 = libc.malloc(16);
+    while out_open || err_open {
+        let elapsed: i64 = now_millis() - start;
+        if elapsed >= limit_ms {
+            timed_out = true;
+            libc.kill(0 - pid, 9);
+            break;
+        }
+        let remain: i32 = (limit_ms - elapsed) as i32;
+        let slice: i32 = if remain > 200 { 200 } else { remain };
+        let mut nfds: u64 = 0;
+        if out_open {
+            write_pollfd(pfds, nfds as usize, out_r, 1);
+            nfds = nfds + 1;
+        }
+        if err_open {
+            write_pollfd(pfds, nfds as usize, err_r, 1);
+            nfds = nfds + 1;
+        }
+        libc.poll(pfds, nfds, slice);
+        if out_open {
+            let n: i32 = append_fd(out, out_r);
+            if n == 0 {
+                out_open = false;
+                libc.close(out_r);
+            }
+        }
+        if err_open {
+            let n2: i32 = append_fd(err, err_r);
+            if n2 == 0 {
+                err_open = false;
+                libc.close(err_r);
+            }
+        }
+    }
+    if out_open {
+        libc.close(out_r);
+    }
+    if err_open {
+        libc.close(err_r);
+    }
+    let st: *mut i32 = libc.malloc(4) as *mut i32;
+    libc.waitpid(pid, st, 0);
+    let status: i32 = @unsafe { *st };
+    libc.free(st as *mut u8);
+    libc.free(pipe_out);
+    libc.free(pipe_err);
+    libc.free(pfds);
+    if timed_out {
+        return 124;
+    }
+    let sig: i32 = status & 127;
+    if sig != 0 {
+        return 128 + sig;
+    }
+    (status / 256) % 256
+}
+
+pub fn remove_tree(path: &str) -> bool {
+    if is_dir(path) {
+        let mut names: Vec<String> = Vec.new();
+        if read_dir(path, &mut names) {
+            let mut i: usize = 0;
+            while i < names.len() {
+                let mut child: String = String.new();
+                child.push_str(path);
+                child.push(47 as char);
+                child.push_str(names[i].as_str());
+                remove_tree(child.as_str());
+                i = i + 1;
+            }
+        }
+        let c: *mut u8 = cstr(path);
+        libc.rmdir(c as *const u8);
+        libc.free(c);
+        return true;
+    }
+    let c2: *mut u8 = cstr(path);
+    libc.unlink(c2 as *const u8);
+    libc.free(c2);
+    true
+}
+
+pub fn days_to_iso(days: i64) -> String {
+    // Civil date from days since 1970-01-01 (Howard Hinnant).
+    let z: i64 = days + 719468;
+    let era: i64 = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y = y + 1;
+    }
+    let mut out: String = String.new();
+    push_pad4(&mut out, y);
+    out.push(45 as char);
+    push_pad2(&mut out, m);
+    out.push(45 as char);
+    push_pad2(&mut out, d);
+    out
+}
+
+fn push_pad2(out: &mut String, n: i64) {
+    if n < 10 {
+        out.push(48 as char);
+    }
+    out.push_str(i64_digits(n).as_str());
+}
+
+fn push_pad4(out: &mut String, n: i64) {
+    if n < 1000 {
+        out.push(48 as char);
+    }
+    if n < 100 {
+        out.push(48 as char);
+    }
+    if n < 10 {
+        out.push(48 as char);
+    }
+    out.push_str(i64_digits(n).as_str());
+}
+
+fn i64_digits(n: i64) -> String {
+    if n == 0 {
+        let mut z: String = String.new();
+        z.push(48 as char);
+        return z;
+    }
+    let mut v: i64 = n;
+    let mut digits: Vec<u8> = Vec.new();
+    while v > 0 {
+        digits.push(((v % 10) as u8) + 48);
+        v = v / 10;
+    }
+    let mut out: String = String.new();
+    let mut i: usize = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i] as char);
+    }
+    out
+}
+
+pub fn iso_to_days(iso: &str) -> i64 {
+    let bytes = iso.as_bytes();
+    if bytes.len() < 10 {
+        return 0 - 1;
+    }
+    let y: i64 = parse_n(iso, 0, 4);
+    let m: i64 = parse_n(iso, 5, 2);
+    let d: i64 = parse_n(iso, 8, 2);
+    if y < 0 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return 0 - 1;
+    }
+    civil_to_days(y, m, d)
+}
+
+fn parse_n(s: &str, start: usize, n: usize) -> i64 {
+    let bytes = s.as_bytes();
+    let mut v: i64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let b: u8 = bytes[start + i];
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        v = v * 10 + ((b - 48) as i64);
+        i = i + 1;
+    }
+    v
+}
+
+fn civil_to_days(y0: i64, m: i64, d: i64) -> i64 {
+    let mut y: i64 = y0;
+    if m <= 2 {
+        y = y - 1;
+    }
+    let era: i64 = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe: i64 = y - era * 400;
+    let mp: i64 = if m > 2 { m - 3 } else { m + 9 };
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+pub fn utc_iso_now() -> String {
+    let secs: i64 = now_seconds();
+    let days: i64 = secs / 86400;
+    let rem: i64 = secs % 86400;
+    let hh: i64 = rem / 3600;
+    let mm: i64 = (rem % 3600) / 60;
+    let ss: i64 = rem % 60;
+    let mut out: String = days_to_iso(days);
+    out.push(84 as char);
+    push_pad2(&mut out, hh);
+    out.push(58 as char);
+    push_pad2(&mut out, mm);
+    out.push(58 as char);
+    push_pad2(&mut out, ss);
+    out.push(43 as char);
+    out.push_str("00:00");
+    out
+}

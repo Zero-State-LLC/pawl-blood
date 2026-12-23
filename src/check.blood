@@ -1,0 +1,381 @@
+mod strutil;
+mod config;
+mod baseline;
+mod adapters_pytest;
+mod metrics;
+mod effects;
+
+pub struct Problem {
+    code: String,
+    subject: String,
+    message: String,
+    ids: Vec<String>,
+}
+
+pub struct CheckReport {
+    status: String,
+    error: String,
+    exit_code: i32,
+    problems: Vec<Problem>,
+    notes: Vec<String>,
+    suite_names: Vec<String>,
+    suite_failures: Vec<i32>,
+    suite_base_failures: Vec<i32>,
+    suite_collected: Vec<i32>,
+    suite_base_collected: Vec<i32>,
+    metric_names: Vec<String>,
+    metric_values: Vec<f64>,
+    metric_baselines: Vec<f64>,
+    metric_dirs: Vec<String>,
+    config_source: String,
+}
+
+fn add_problem(r: &mut CheckReport, code: &str, subject: &str, message: &str, ids: Vec<String>) {
+    r.problems.push(Problem {
+        code: strutil.copy_str(code),
+        subject: strutil.copy_str(subject),
+        message: strutil.copy_str(message),
+        ids: ids,
+    });
+}
+
+fn contains_id(ids: &Vec<String>, id: &str) -> bool {
+    strutil.vec_contains(ids, id)
+}
+
+fn outcome_of(run: &adapters_pytest.SuiteRun, id: &str) -> String {
+    let mut i: usize = 0;
+    while i < run.ids.len() {
+        if str_eq(run.ids[i].as_str(), id) {
+            return strutil.copy_string(&run.outcomes[i]);
+        }
+        i = i + 1;
+    }
+    String.new()
+}
+
+fn failing_ids(run: &adapters_pytest.SuiteRun) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < run.ids.len() {
+        if str_eq(run.outcomes[i].as_str(), "failed") {
+            out.push(strutil.copy_string(&run.ids[i]));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn skipped_ids(run: &adapters_pytest.SuiteRun) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < run.ids.len() {
+        if str_eq(run.outcomes[i].as_str(), "skipped") {
+            out.push(strutil.copy_string(&run.ids[i]));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn minus_quarantine(ids: &Vec<String>, q: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < ids.len() {
+        if !contains_id(q, ids[i].as_str()) {
+            out.push(strutil.copy_string(&ids[i]));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn compare_suite(
+    suite: &config.SuiteCfg,
+    base: &baseline.SuiteBase,
+    runs: &Vec<adapters_pytest.SuiteRun>,
+    quarantined: &Vec<String>,
+    lock: bool,
+    report: &mut CheckReport
+) {
+    let main: adapters_pytest.SuiteRun = adapters_pytest.SuiteRun {
+        ids: clone_vec(&runs[0].ids),
+        outcomes: clone_vec(&runs[0].outcomes),
+        exit_code: runs[0].exit_code,
+        order: strutil.copy_string(&runs[0].order),
+        ok: runs[0].ok,
+        err: strutil.copy_string(&runs[0].err),
+    };
+    let failing: Vec<String> = minus_quarantine(&failing_ids(&main), quarantined);
+    let base_failing: Vec<String> = minus_quarantine(&base.failing_ids, quarantined);
+    let mut new_fail: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < failing.len() {
+        if !contains_id(&base_failing, failing[i].as_str()) {
+            new_fail.push(strutil.copy_string(&failing[i]));
+        }
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut new_fail);
+    let mut fixed: Vec<String> = Vec.new();
+    i = 0;
+    while i < base_failing.len() {
+        if !contains_id(&failing, base_failing[i].as_str()) {
+            if str_eq(base.identity.as_str(), "ids") {
+                if str_eq(outcome_of(&main, base_failing[i].as_str()).as_str(), "passed") {
+                    fixed.push(strutil.copy_string(&base_failing[i]));
+                }
+            } else {
+                fixed.push(strutil.copy_string(&base_failing[i]));
+            }
+        }
+        i = i + 1;
+    }
+    if str_eq(base.identity.as_str(), "ids") {
+        if new_fail.len() > 0 {
+            let mut msg: String = strutil.i64_to_string(new_fail.len() as i64);
+            msg.push_str(" test(s) fail that the baseline records as passing");
+            add_problem(report, "NEW_FAILURE", suite.name.as_str(), msg.as_str(), clone_vec(&new_fail));
+        }
+        let mut missing: Vec<String> = Vec.new();
+        i = 0;
+        while i < base.collected_ids.len() {
+            if !contains_id(&main.ids, base.collected_ids[i].as_str()) {
+                missing.push(strutil.copy_string(&base.collected_ids[i]));
+            }
+            i = i + 1;
+        }
+        strutil.sort_strings(&mut missing);
+        if missing.len() > 0 {
+            let mut msg: String = strutil.i64_to_string(missing.len() as i64);
+            msg.push_str(" test(s) in the baseline were not collected or did not run");
+            add_problem(report, "MISSING_TESTS", suite.name.as_str(), msg.as_str(), missing);
+        }
+        let skipped: Vec<String> = skipped_ids(&main);
+        let mut newly: Vec<String> = Vec.new();
+        i = 0;
+        while i < skipped.len() {
+            if contains_id(&base.collected_ids, skipped[i].as_str()) && !contains_id(&base.skipped_ids, skipped[i].as_str()) {
+                newly.push(strutil.copy_string(&skipped[i]));
+            }
+            i = i + 1;
+        }
+        if newly.len() > 0 {
+            let mut msg: String = strutil.i64_to_string(newly.len() as i64);
+            msg.push_str(" test(s) now skip that ran in the baseline");
+            add_problem(report, "NEWLY_SKIPPED", suite.name.as_str(), msg.as_str(), newly);
+        }
+    } else if failing.len() > base_failing.len() {
+        add_problem(report, "NEW_FAILURE", suite.name.as_str(), "failures exceed the baseline", clone_vec(&failing));
+    }
+    let collected: i32 = main.ids.len() as i32;
+    if collected < base.collected {
+        let mut msg: String = strutil.i64_to_string(collected as i64);
+        msg.push_str(" tests collected, below the floor of ");
+        msg.push_str(strutil.i64_to_string(base.collected as i64).as_str());
+        add_problem(report, "COLLECTION_DROP", suite.name.as_str(), msg.as_str(), Vec.new());
+    }
+    let mut ri: usize = 1;
+    while ri < runs.len() {
+        let alt_fail: Vec<String> = minus_quarantine(&failing_ids(&runs[ri]), quarantined);
+        let mut od: Vec<String> = Vec.new();
+        i = 0;
+        while i < alt_fail.len() {
+            if !contains_id(&failing, alt_fail[i].as_str()) && !contains_id(&base.order_dependent, alt_fail[i].as_str()) && !contains_id(&base_failing, alt_fail[i].as_str()) {
+                od.push(strutil.copy_string(&alt_fail[i]));
+            }
+            i = i + 1;
+        }
+        if od.len() > 0 {
+            add_problem(report, "ORDER_DEPENDENT_FAILURE", suite.name.as_str(), "tests fail only in an alternate order", od);
+        }
+        ri = ri + 1;
+    }
+    if fixed.len() > 0 {
+        let mut msg: String = strutil.i64_to_string(fixed.len() as i64);
+        msg.push_str(" baseline failure(s) now pass. Run 'pawl update' and commit the tighter baseline in this change.");
+        if lock {
+            add_problem(report, "STALE_BASELINE", suite.name.as_str(), msg.as_str(), clone_vec(&fixed));
+        } else {
+            let mut note: String = strutil.copy_string(&suite.name);
+            note.push_str(": ");
+            note.push_str(msg.as_str());
+            report.notes.push(note);
+        }
+    }
+    if collected > base.collected {
+        if str_eq(base.identity.as_str(), "ids") {
+            let mut unb: Vec<String> = Vec.new();
+            i = 0;
+            while i < main.ids.len() {
+                if !contains_id(&base.collected_ids, main.ids[i].as_str()) {
+                    unb.push(strutil.copy_string(&main.ids[i]));
+                }
+                i = i + 1;
+            }
+            strutil.sort_strings(&mut unb);
+            let mut msg: String = strutil.i64_to_string(unb.len() as i64);
+            msg.push_str(" collected test(s) are not in the baseline; run 'pawl update' so they are protected.");
+            add_problem(report, "UNBASELINED_TESTS", suite.name.as_str(), msg.as_str(), unb);
+        } else {
+            add_problem(report, "UNBASELINED_TESTS", suite.name.as_str(), "new tests are not yet in the baseline", Vec.new());
+        }
+    }
+    report.suite_names.push(strutil.copy_string(&suite.name));
+    report.suite_failures.push(failing.len() as i32);
+    report.suite_base_failures.push(base_failing.len() as i32);
+    report.suite_collected.push(collected);
+    report.suite_base_collected.push(base.collected);
+}
+
+fn clone_vec(v: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < v.len() {
+        out.push(strutil.copy_string(&v[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn order_label(index: i32) -> String {
+    if index == 0 { strutil.copy_str("default") }
+    else if index == 1 { strutil.copy_str("reverse") }
+    else {
+        let mut s: String = strutil.copy_str("random:");
+        s.push_str(strutil.i64_to_string(index as i64).as_str());
+        s
+    }
+}
+
+pub fn run_check(cfg: &config.Config, base: &baseline.Baseline, ci: bool, lock: bool, today_days: i64) -> CheckReport / {effects.Fs, effects.Proc, effects.Clock} {
+    let mut report: CheckReport = CheckReport {
+        status: strutil.copy_str("pass"),
+        error: String.new(),
+        exit_code: 0,
+        problems: Vec.new(),
+        notes: Vec.new(),
+        suite_names: Vec.new(),
+        suite_failures: Vec.new(),
+        suite_base_failures: Vec.new(),
+        suite_collected: Vec.new(),
+        suite_base_collected: Vec.new(),
+        metric_names: Vec.new(),
+        metric_values: Vec.new(),
+        metric_baselines: Vec.new(),
+        metric_dirs: Vec.new(),
+        config_source: strutil.copy_string(&cfg.source),
+    };
+    // orphan suites/metrics
+    let mut si: usize = 0;
+    while si < base.suites.len() {
+        let mut found: bool = false;
+        let mut j: usize = 0;
+        while j < cfg.suites.len() {
+            if str_eq(cfg.suites[j].name.as_str(), base.suites[si].name.as_str()) { found = true; }
+            j = j + 1;
+        }
+        j = 0;
+        while j < cfg.metrics.len() {
+            if str_eq(cfg.metrics[j].name.as_str(), base.suites[si].name.as_str()) { found = true; }
+            j = j + 1;
+        }
+        if !found {
+            add_problem(&mut report, "SUITE_REMOVED", base.suites[si].name.as_str(), "the baseline tracks this suite or metric but the config no longer runs it", Vec.new());
+        }
+        si = si + 1;
+    }
+    si = 0;
+    while si < cfg.suites.len() {
+        if cfg.suites[si].ci_only && !ci {
+            let mut note: String = strutil.copy_string(&cfg.suites[si].name);
+            note.push_str(": skipped (ci_only)");
+            report.notes.push(note);
+            si = si + 1;
+            continue;
+        }
+        if !str_eq(cfg.suites[si].adapter.as_str(), "pytest") {
+            report.status = strutil.copy_str("error");
+            report.error = strutil.copy_str("v0.1 supports the pytest adapter only");
+            report.exit_code = 2;
+            return report;
+        }
+        let bidx: i32 = baseline.find_suite(base, cfg.suites[si].name.as_str());
+        if bidx < 0 {
+            add_problem(&mut report, "NOT_IN_BASELINE", cfg.suites[si].name.as_str(), "no baseline entry; run 'pawl update'", Vec.new());
+            si = si + 1;
+            continue;
+        }
+        let mut runs: Vec<adapters_pytest.SuiteRun> = Vec.new();
+        let orders: i32 = cfg.suites[si].check_orders;
+        let mut oi: i32 = 0;
+        while oi < orders {
+            let label: String = order_label(oi);
+            let run: adapters_pytest.SuiteRun = adapters_pytest.run_pytest(
+                &cfg.suites[si].command,
+                cfg.root.as_str(),
+                cfg.suites[si].cwd.as_str(),
+                cfg.suites[si].timeout,
+                label.as_str()
+            );
+            if !run.ok {
+                report.status = strutil.copy_str("error");
+                report.error = run.err;
+                report.exit_code = 2;
+                return report;
+            }
+            runs.push(run);
+            oi = oi + 1;
+        }
+        let q: Vec<String> = baseline.active_quarantine(base, cfg.suites[si].name.as_str(), today_days);
+        compare_suite(&cfg.suites[si], &base.suites[bidx as usize], &runs, &q, lock, &mut report);
+        si = si + 1;
+    }
+    si = 0;
+    while si < cfg.metrics.len() {
+        if cfg.metrics[si].ci_only && !ci {
+            si = si + 1;
+            continue;
+        }
+        let mut cwd: String = strutil.copy_string(&cfg.root);
+        if !str_eq(cfg.metrics[si].cwd.as_str(), ".") {
+            cwd = strutil.join_slash(cfg.root.as_str(), cfg.metrics[si].cwd.as_str());
+        }
+        let value: f64 = metrics.measure(&cfg.metrics[si].command, cwd.as_str(), cfg.metrics[si].timeout, cfg.metrics[si].extract.as_str(), cfg.metrics[si].name.as_str());
+        if value < 0.0 {
+            report.status = strutil.copy_str("error");
+            report.error = strutil.copy_str("metric command failed");
+            report.exit_code = 2;
+            return report;
+        }
+        let midx: i32 = baseline.find_metric(base, cfg.metrics[si].name.as_str());
+        if midx < 0 {
+            add_problem(&mut report, "NOT_IN_BASELINE", cfg.metrics[si].name.as_str(), "no baseline entry; run 'pawl update'", Vec.new());
+            si = si + 1;
+            continue;
+        }
+        let base_value: f64 = base.metrics[midx as usize].value;
+        let delta: i32 = metrics.metric_delta(cfg.metrics[si].direction.as_str(), value, base_value, cfg.metrics[si].tolerance);
+        report.metric_names.push(strutil.copy_string(&cfg.metrics[si].name));
+        report.metric_values.push(value);
+        report.metric_baselines.push(base_value);
+        report.metric_dirs.push(strutil.copy_string(&cfg.metrics[si].direction));
+        if delta == 1 {
+            add_problem(&mut report, "METRIC_REGRESSION", cfg.metrics[si].name.as_str(), "metric is worse than the baseline", Vec.new());
+        } else if delta == 0 - 1 {
+            let mut msg: String = strutil.copy_string(&cfg.metrics[si].name);
+            msg.push_str(" improved; run 'pawl update'");
+            if lock {
+                add_problem(&mut report, "STALE_BASELINE", cfg.metrics[si].name.as_str(), msg.as_str(), Vec.new());
+            } else {
+                report.notes.push(msg);
+            }
+        }
+        si = si + 1;
+    }
+    if report.problems.len() > 0 {
+        report.status = strutil.copy_str("fail");
+        report.exit_code = 1;
+    }
+    report
+}

@@ -1,0 +1,103 @@
+mod strutil;
+mod effects;
+
+pub fn git_ok(root: &str, args: &Vec<String>, out: &mut String) -> i32 / {effects.Git} {
+    perform effects.Git.run(root, args, out)
+}
+
+pub fn toplevel(root: &str, out: &mut String) -> bool / {effects.Git} {
+    let mut args: Vec<String> = Vec.new();
+    args.push(strutil.copy_str("rev-parse"));
+    args.push(strutil.copy_str("--show-toplevel"));
+    let code: i32 = perform effects.Git.run(root, &args, out);
+    *out = strutil.trim(out.as_str());
+    code == 0
+}
+
+pub fn prefix(root: &str, out: &mut String) -> bool / {effects.Git} {
+    let mut args: Vec<String> = Vec.new();
+    args.push(strutil.copy_str("rev-parse"));
+    args.push(strutil.copy_str("--show-prefix"));
+    let code: i32 = perform effects.Git.run(root, &args, out);
+    *out = strutil.trim(out.as_str());
+    code == 0
+}
+
+pub fn merge_base(root: &str, base: &str, out: &mut String) -> bool / {effects.Git} {
+    let mut args: Vec<String> = Vec.new();
+    args.push(strutil.copy_str("merge-base"));
+    args.push(strutil.copy_str(base));
+    args.push(strutil.copy_str("HEAD"));
+    let mut tmp: String = String.new();
+    let code: i32 = perform effects.Git.run(root, &args, &mut tmp);
+    tmp = strutil.trim(tmp.as_str());
+    if code == 0 && tmp.len() > 0 {
+        *out = tmp;
+        return true;
+    }
+    let mut args2: Vec<String> = Vec.new();
+    args2.push(strutil.copy_str("rev-parse"));
+    args2.push(strutil.copy_str("--verify"));
+    args2.push(strutil.copy_str(base));
+    let code2: i32 = perform effects.Git.run(root, &args2, out);
+    *out = strutil.trim(out.as_str());
+    code2 == 0
+}
+
+pub fn show(root: &str, reference: &str, path: &str, out: &mut String) -> bool / {effects.Git} {
+    perform effects.Git.show(root, reference, path, out)
+}
+
+pub fn changed_files(root: &str, base: &str, statuses: &mut Vec<String>, paths: &mut Vec<String>) -> bool / {effects.Git} {
+    let mut args: Vec<String> = Vec.new();
+    args.push(strutil.copy_str("diff"));
+    args.push(strutil.copy_str("--name-status"));
+    args.push(strutil.copy_str("--no-renames"));
+    args.push(strutil.copy_str(base));
+    args.push(strutil.copy_str("--"));
+    let mut out: String = String.new();
+    let code: i32 = perform effects.Git.run(root, &args, &mut out);
+    if code != 0 {
+        return false;
+    }
+    let lines: Vec<String> = strutil.split_lines(out.as_str());
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if strutil.trim(lines[i].as_str()).len() > 0 {
+            let parts: Vec<String> = strutil.split_char(lines[i].as_str(), 9);
+            if parts.len() >= 2 {
+                let st: String = strutil.substr(parts[0].as_str(), 0, 1);
+                statuses.push(st);
+                paths.push(strutil.copy_string(&parts[1]));
+            }
+        }
+        i = i + 1;
+    }
+    let mut args2: Vec<String> = Vec.new();
+    args2.push(strutil.copy_str("ls-files"));
+    args2.push(strutil.copy_str("--others"));
+    args2.push(strutil.copy_str("--exclude-standard"));
+    let mut out2: String = String.new();
+    perform effects.Git.run(root, &args2, &mut out2);
+    let lines2: Vec<String> = strutil.split_lines(out2.as_str());
+    i = 0;
+    while i < lines2.len() {
+        if strutil.trim(lines2[i].as_str()).len() > 0 {
+            statuses.push(strutil.copy_str("A"));
+            paths.push(strutil.trim(lines2[i].as_str()));
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn diff_text(root: &str, base: &str, path: &str, out: &mut String) -> i32 / {effects.Git} {
+    let mut args: Vec<String> = Vec.new();
+    args.push(strutil.copy_str("diff"));
+    args.push(strutil.copy_str("--no-renames"));
+    args.push(strutil.copy_str("-U0"));
+    args.push(strutil.copy_str(base));
+    args.push(strutil.copy_str("--"));
+    args.push(strutil.copy_str(path));
+    perform effects.Git.run(root, &args, out)
+}

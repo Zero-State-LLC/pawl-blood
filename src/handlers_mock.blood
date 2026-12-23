@@ -1,0 +1,31 @@
+// In-memory handlers for unit tests. State lives in the handler.
+mod effects;
+mod strutil;
+
+deep handler MockClock for effects.Clock {
+    let mut days: i64
+    op today_days() {
+        resume(days)
+    }
+    op now_iso(out) {
+        *out = strutil.copy_str("2026-10-13T00:00:00+00:00");
+        resume(0)
+    }
+}
+
+deep handler MockEnv for effects.Env {
+    op get(name, out) {
+        *out = String.new();
+        resume(false)
+    }
+}
+
+deep handler StopFail for effects.Fail {
+    return(x) { x }
+    op config_error(msg) {
+        2
+    }
+    op preflight(msg) {
+        3
+    }
+}
