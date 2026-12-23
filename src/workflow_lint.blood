@@ -1,0 +1,400 @@
+// Lint the workflow job that runs Pawl for bypasses. Step names are not commands.
+
+mod strutil;
+
+fn lstrip_copy(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() && (b[i] == 32 || b[i] == 9) {
+        i = i + 1;
+    }
+    strutil.substr(line, i, b.len())
+}
+
+fn indent_of(line: &str) -> usize {
+    let b = line.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() && b[i] == 32 {
+        i = i + 1;
+    }
+    i
+}
+
+fn is_comment_line(line: &str) -> bool {
+    strutil.starts_with(lstrip_copy(line).as_str(), "#")
+}
+
+fn drop_comments(text: &str) -> String {
+    let lines: Vec<String> = strutil.split_lines(text);
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if !is_comment_line(lines[i].as_str()) {
+            if out.len() > 0 { out.push(10 as char); }
+            out.push_str(lines[i].as_str());
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn is_jobs_header(line: &str) -> bool {
+    let t: String = strutil.trim(line);
+    str_eq(t.as_str(), "jobs:") || strutil.starts_with(t.as_str(), "jobs:")
+}
+
+fn job_name_of(line: &str) -> String {
+    let b = line.as_bytes();
+    if b.len() < 3 || b[0] != 32 || b[1] != 32 {
+        return String.new();
+    }
+    if b[2] == 32 || b[2] == 9 {
+        return String.new();
+    }
+    let mut i: usize = 2;
+    while i < b.len() {
+        let c: u8 = b[i];
+        let ok: bool = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45;
+        if !ok { break; }
+        i = i + 1;
+    }
+    if i == 2 || i >= b.len() || b[i] != 58 {
+        return String.new();
+    }
+    strutil.substr(line, 2, i)
+}
+
+fn is_top_level(line: &str) -> bool {
+    if line.as_bytes().len() == 0 { return false; }
+    let c: u8 = line.as_bytes()[0];
+    c != 32 && c != 9 && c != 35
+}
+
+pub fn is_workflow_path(path: &str) -> bool {
+    let name: String = strutil.basename(path);
+    if !(strutil.ends_with(name.as_str(), ".yml") || strutil.ends_with(name.as_str(), ".yaml")) {
+        return false;
+    }
+    strutil.contains(path, ".github/") && strutil.contains(path, "workflows/")
+}
+
+fn is_gate_filename(path: &str) -> bool {
+    let name: String = strutil.basename(path);
+    str_eq(name.as_str(), "pawl.yml") || str_eq(name.as_str(), "pawl.yaml")
+}
+
+fn lower_copy(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c: u8 = b[i];
+        if c >= 65 && c <= 90 {
+            out.push((c + 32) as char);
+        } else {
+            out.push(c as char);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn has_continue_on_error(config: &str) -> bool {
+    let low: String = lower_copy(config);
+    let mut i: i32 = strutil.index_of(low.as_str(), "continue-on-error:");
+    if i < 0 { return false; }
+    let rest: String = strutil.substr(low.as_str(), (i as usize) + 18, low.as_bytes().len());
+    let t: String = strutil.trim(rest.as_str());
+    strutil.starts_with(t.as_str(), "true") || strutil.starts_with(t.as_str(), "yes")
+        || strutil.starts_with(t.as_str(), "'true'") || strutil.starts_with(t.as_str(), "\"true\"")
+        || strutil.starts_with(t.as_str(), "'yes'") || strutil.starts_with(t.as_str(), "\"yes\"")
+}
+
+fn has_if_false(config: &str) -> bool {
+    let lines: Vec<String> = strutil.split_lines(config);
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let t: String = strutil.trim(lines[i].as_str());
+        if strutil.starts_with(t.as_str(), "if:") {
+            let mut rest: String = strutil.substr(t.as_str(), 3, t.as_bytes().len());
+            rest = strutil.trim(rest.as_str());
+            if strutil.starts_with(rest.as_str(), "false")
+                || strutil.starts_with(rest.as_str(), "'false'")
+                || strutil.starts_with(rest.as_str(), "\"false\"") {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn has_or_true(scripts: &str) -> bool {
+    let b = scripts.as_bytes();
+    let mut i: usize = 0;
+    while i + 1 < b.len() {
+        if b[i] == 124 && b[i + 1] == 124 {
+            let mut j: usize = i + 2;
+            while j < b.len() && (b[j] == 32 || b[j] == 9) {
+                j = j + 1;
+            }
+            if j + 4 <= b.len() && b[j] == 116 && b[j + 1] == 114 && b[j + 2] == 117 && b[j + 3] == 101 {
+                let after: usize = j + 4;
+                if after >= b.len() || !((b[after] >= 48 && b[after] <= 57) || (b[after] >= 65 && b[after] <= 90) || (b[after] >= 97 && b[after] <= 122) || b[after] == 95) {
+                    return true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn has_flag(scripts: &str, flag: &str) -> bool {
+    let idx: i32 = strutil.index_of(scripts, flag);
+    if idx < 0 { return false; }
+    let start: usize = idx as usize;
+    let end: usize = start + flag.as_bytes().len();
+    let b = scripts.as_bytes();
+    if end < b.len() {
+        let c: u8 = b[end];
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            return false;
+        }
+    }
+    true
+}
+
+fn invokes(scripts: &str, command: &str) -> bool {
+    let mut needle: String = strutil.copy_str("pawl ");
+    needle.push_str(command);
+    if strutil.contains(scripts, needle.as_str()) { return true; }
+    needle = strutil.copy_str("\"$PAWL\" ");
+    needle.push_str(command);
+    if strutil.contains(scripts, needle.as_str()) { return true; }
+    needle = strutil.copy_str("$PAWL ");
+    needle.push_str(command);
+    strutil.contains(scripts, needle.as_str())
+}
+
+fn run_line_rest(line: &str) -> String {
+    let t: String = lstrip_copy(line);
+    if strutil.starts_with(t.as_str(), "- ") {
+        let rest: String = strutil.substr(t.as_str(), 2, t.as_bytes().len());
+        let r2: String = strutil.trim(rest.as_str());
+        if strutil.starts_with(r2.as_str(), "run:") {
+            return strutil.trim(strutil.substr(r2.as_str(), 4, r2.as_bytes().len()).as_str());
+        }
+        return String.new();
+    }
+    if strutil.starts_with(t.as_str(), "run:") {
+        return strutil.trim(strutil.substr(t.as_str(), 4, t.as_bytes().len()).as_str());
+    }
+    String.new()
+}
+
+fn is_run_line(line: &str) -> bool {
+    let t: String = lstrip_copy(line);
+    if strutil.starts_with(t.as_str(), "run:") { return true; }
+    if strutil.starts_with(t.as_str(), "- ") {
+        let rest: String = strutil.trim(strutil.substr(t.as_str(), 2, t.as_bytes().len()).as_str());
+        return strutil.starts_with(rest.as_str(), "run:");
+    }
+    false
+}
+
+fn is_block_run(rest: &str) -> bool {
+    str_eq(rest, "|") || str_eq(rest, ">") || str_eq(rest, "|-") || str_eq(rest, ">-") || str_eq(rest, "|+") || str_eq(rest, ">+")
+}
+
+pub fn run_scripts(body: &str) -> String {
+    let code: String = drop_comments(body);
+    let lines: Vec<String> = strutil.split_lines(code.as_str());
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if is_run_line(lines[i].as_str()) {
+            let indent: usize = indent_of(lines[i].as_str());
+            let rest: String = run_line_rest(lines[i].as_str());
+            if is_block_run(rest.as_str()) {
+                i = i + 1;
+                while i < lines.len() {
+                    if strutil.trim(lines[i].as_str()).len() > 0 && indent_of(lines[i].as_str()) <= indent {
+                        break;
+                    }
+                    if out.len() > 0 { out.push(10 as char); }
+                    out.push_str(lines[i].as_str());
+                    i = i + 1;
+                }
+                continue;
+            }
+            if out.len() > 0 { out.push(10 as char); }
+            out.push_str(rest.as_str());
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn step_config(body: &str) -> String {
+    let code: String = drop_comments(body);
+    let lines: Vec<String> = strutil.split_lines(code.as_str());
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let t: String = lstrip_copy(lines[i].as_str());
+        if !strutil.starts_with(t.as_str(), "name:") {
+            if out.len() > 0 { out.push(10 as char); }
+            out.push_str(lines[i].as_str());
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn runs_pawl(body: &str) -> bool {
+    let scripts: String = run_scripts(body);
+    invokes(scripts.as_str(), "check") || invokes(scripts.as_str(), "guard")
+}
+
+pub fn collect_jobs(text: &str, names: &mut Vec<String>, bodies: &mut Vec<String>) {
+    let lines: Vec<String> = strutil.split_lines(text);
+    let mut start: i32 = 0 - 1;
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if is_jobs_header(lines[i].as_str()) {
+            start = (i as i32) + 1;
+            break;
+        }
+        i = i + 1;
+    }
+    if start < 0 { return; }
+    let mut name: String = String.new();
+    let mut body: String = String.new();
+    i = start as usize;
+    while i < lines.len() {
+        if is_top_level(lines[i].as_str()) {
+            break;
+        }
+        let jn: String = job_name_of(lines[i].as_str());
+        if jn.len() > 0 {
+            if name.len() > 0 {
+                names.push(strutil.copy_string(&name));
+                bodies.push(strutil.copy_string(&body));
+            }
+            name = jn;
+            body = strutil.copy_string(&lines[i]);
+        } else if name.len() > 0 {
+            body.push(10 as char);
+            body.push_str(lines[i].as_str());
+        }
+        i = i + 1;
+    }
+    if name.len() > 0 {
+        names.push(name);
+        bodies.push(body);
+    }
+}
+
+pub fn has_gate_jobs(text: &str) -> bool {
+    let mut names: Vec<String> = Vec.new();
+    let mut bodies: Vec<String> = Vec.new();
+    collect_jobs(text, &mut names, &mut bodies);
+    let mut i: usize = 0;
+    while i < names.len() {
+        if str_eq(names[i].as_str(), "pawl") || runs_pawl(bodies[i].as_str()) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn lint_gate_workflow(text: &str, require_job: bool, problems: &mut Vec<String>) {
+    let mut names: Vec<String> = Vec.new();
+    let mut bodies: Vec<String> = Vec.new();
+    collect_jobs(text, &mut names, &mut bodies);
+    let mut chosen_n: Vec<String> = Vec.new();
+    let mut chosen_b: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < names.len() {
+        if str_eq(names[i].as_str(), "pawl") || runs_pawl(bodies[i].as_str()) {
+            chosen_n.push(strutil.copy_string(&names[i]));
+            chosen_b.push(strutil.copy_string(&bodies[i]));
+        }
+        i = i + 1;
+    }
+    if chosen_n.len() == 0 {
+        if require_job {
+            problems.push(strutil.copy_str("the pawl job was removed. Restore the job that runs 'pawl check' and 'pawl guard'."));
+        }
+        return;
+    }
+    i = 0;
+    while i < chosen_n.len() {
+        let scripts: String = run_scripts(chosen_b[i].as_str());
+        let config: String = step_config(chosen_b[i].as_str());
+        if has_continue_on_error(config.as_str()) {
+            let mut m: String = strutil.copy_str("continue-on-error: true in job '");
+            m.push_str(chosen_n[i].as_str());
+            m.push(39 as char);
+            problems.push(m);
+        }
+        if has_if_false(config.as_str()) {
+            let mut m: String = strutil.copy_str("if: false in job '");
+            m.push_str(chosen_n[i].as_str());
+            m.push(39 as char);
+            problems.push(m);
+        }
+        if has_or_true(scripts.as_str()) {
+            let mut m: String = strutil.copy_str("|| true in job '");
+            m.push_str(chosen_n[i].as_str());
+            m.push(39 as char);
+            problems.push(m);
+        }
+        if has_flag(scripts.as_str(), "--approved") {
+            let mut m: String = strutil.copy_str("--approved in job '");
+            m.push_str(chosen_n[i].as_str());
+            m.push(39 as char);
+            problems.push(m);
+        }
+        if has_flag(scripts.as_str(), "--bootstrap") {
+            let mut m: String = strutil.copy_str("--bootstrap in job '");
+            m.push_str(chosen_n[i].as_str());
+            m.push(39 as char);
+            problems.push(m);
+        }
+        if require_job || str_eq(chosen_n[i].as_str(), "pawl") || runs_pawl(chosen_b[i].as_str()) {
+            if !invokes(scripts.as_str(), "check") {
+                let mut m: String = strutil.copy_str("job '");
+                m.push_str(chosen_n[i].as_str());
+                m.push_str("' no longer runs pawl check");
+                problems.push(m);
+            }
+            if !invokes(scripts.as_str(), "guard") {
+                let mut m: String = strutil.copy_str("job '");
+                m.push_str(chosen_n[i].as_str());
+                m.push_str("' no longer runs pawl guard");
+                problems.push(m);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+pub fn workflow_bypass_messages(path: &str, status: &str, base_text: &str, head_text: &str, has_base: bool, has_head: bool, out: &mut Vec<String>) {
+    if !is_workflow_path(path) {
+        return;
+    }
+    let gate_name: bool = is_gate_filename(path);
+    let base_gate: bool = has_base && (gate_name || has_gate_jobs(base_text));
+    let head_gate: bool = has_head && (gate_name || has_gate_jobs(head_text));
+    if !gate_name && !base_gate && !head_gate {
+        return;
+    }
+    if str_eq(status, "D") || !has_head {
+        out.push(strutil.copy_str("the pawl job was removed. Restore the job that runs 'pawl check' and 'pawl guard'."));
+        return;
+    }
+    lint_gate_workflow(head_text, gate_name || base_gate, out);
+}

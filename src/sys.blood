@@ -29,6 +29,7 @@ bridge "C" libc {
     fn realpath(path: *const u8, resolved: *mut u8) -> *mut u8;
     fn unlink(path: *const u8) -> i32;
     fn rmdir(path: *const u8) -> i32;
+    fn mkdir(path: *const u8, mode: i32) -> i32;
     fn setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32;
     fn clock_gettime(clk: i32, ts: *mut u8) -> i32;
 }
@@ -440,6 +441,34 @@ pub fn run_argv(
         return 128 + sig;
     }
     (status / 256) % 256
+}
+
+pub fn mkdir_p(path: &str) -> bool {
+    if path.as_bytes().len() == 0 {
+        return false;
+    }
+    if is_dir(path) {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    let mut prefix: String = String.new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == 47 && prefix.len() > 0 && !is_dir(prefix.as_str()) {
+            let c: *mut u8 = cstr(prefix.as_str());
+            libc.mkdir(c as *const u8, 493);
+            libc.free(c);
+        }
+        prefix.push(bytes[i] as char);
+        i = i + 1;
+    }
+    if is_dir(path) {
+        return true;
+    }
+    let c2: *mut u8 = cstr(path);
+    libc.mkdir(c2 as *const u8, 493);
+    libc.free(c2);
+    is_dir(path)
 }
 
 pub fn remove_tree(path: &str) -> bool {

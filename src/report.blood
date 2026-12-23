@@ -22,7 +22,7 @@ pub fn check_json(r: &check.CheckReport) -> String / {effects.Clock} {
     let mut now: String = String.new();
     perform effects.Clock.now_iso(&mut now);
     let mut out: String = String.new();
-    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"check\",\n");
+    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.2.0\",\n  \"kind\": \"check\",\n");
     out.push_str("  \"status\": ");
     json.escape_into(&mut out, r.status.as_str());
     out.push_str(",\n  \"exit_code\": ");
@@ -97,7 +97,7 @@ pub fn guard_json(r: &guard.GuardReport) -> String / {effects.Clock} {
     let mut now: String = String.new();
     perform effects.Clock.now_iso(&mut now);
     let mut out: String = String.new();
-    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"guard\",\n");
+    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.2.0\",\n  \"kind\": \"guard\",\n");
     out.push_str("  \"status\": ");
     json.escape_into(&mut out, r.status.as_str());
     out.push_str(",\n  \"exit_code\": ");
@@ -106,9 +106,18 @@ pub fn guard_json(r: &guard.GuardReport) -> String / {effects.Clock} {
     json.escape_into(&mut out, now.as_str());
     out.push_str(",\n  \"base\": ");
     json.escape_into(&mut out, r.base.as_str());
+    out.push_str(",\n  \"approved\": ");
+    if r.approved { out.push_str("true"); } else { out.push_str("false"); }
     out.push_str(",\n  \"error\": ");
     json.escape_into(&mut out, r.error.as_str());
-    out.push_str(",\n  \"findings\": [\n");
+    out.push_str(",\n  \"notes\": [");
+    let mut n: usize = 0;
+    while n < r.notes.len() {
+        if n > 0 { out.push_str(", "); }
+        json.escape_into(&mut out, r.notes[n].as_str());
+        n = n + 1;
+    }
+    out.push_str("],\n  \"findings\": [\n");
     let mut i: usize = 0;
     while i < r.findings.len() {
         if i > 0 { out.push_str(",\n"); }
@@ -120,10 +129,33 @@ pub fn guard_json(r: &guard.GuardReport) -> String / {effects.Clock} {
         json.escape_into(&mut out, r.findings[i].path.as_str());
         out.push_str(", \"message\": ");
         json.escape_into(&mut out, r.findings[i].message.as_str());
+        out.push_str(", \"fix\": ");
+        json.escape_into(&mut out, r.findings[i].fix.as_str());
+        out.push_str(", \"ids\": ");
+        emit_ids(&mut out, &r.findings[i].ids);
         out.push(125 as char);
         i = i + 1;
     }
     out.push_str("\n  ]\n}\n");
+    out
+}
+
+pub fn update_json(status: &str, code: i32, error: &str, message: &str) -> String / {effects.Clock} {
+    let mut now: String = String.new();
+    perform effects.Clock.now_iso(&mut now);
+    let mut out: String = String.new();
+    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.2.0\",\n  \"kind\": \"update\",\n");
+    out.push_str("  \"status\": ");
+    json.escape_into(&mut out, status);
+    out.push_str(",\n  \"exit_code\": ");
+    out.push_str(strutil.i64_to_string(code as i64).as_str());
+    out.push_str(",\n  \"generated_at\": ");
+    json.escape_into(&mut out, now.as_str());
+    out.push_str(",\n  \"error\": ");
+    json.escape_into(&mut out, error);
+    out.push_str(",\n  \"message\": ");
+    json.escape_into(&mut out, message);
+    out.push_str("\n}\n");
     out
 }
 
@@ -173,6 +205,8 @@ pub fn guard_text(r: &guard.GuardReport) -> String {
         out.push_str(r.findings[i].path.as_str());
         out.push_str(": ");
         out.push_str(r.findings[i].message.as_str());
+        out.push_str(" Fix: ");
+        out.push_str(r.findings[i].fix.as_str());
         out.push(10 as char);
         i = i + 1;
     }

@@ -189,6 +189,21 @@ pub fn join_slash(a: &str, b: &str) -> String {
     out
 }
 
+pub fn parent_dir(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut i: usize = bytes.len();
+    while i > 0 {
+        i = i - 1;
+        if bytes[i] == 47 {
+            if i == 0 {
+                return copy_str("/");
+            }
+            return substr(path, 0, i);
+        }
+    }
+    String.new()
+}
+
 pub fn basename(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut i: usize = bytes.len();
