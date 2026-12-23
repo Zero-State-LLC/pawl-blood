@@ -45,6 +45,8 @@ export BLOOD_RUST_RUNTIME=$BLOOD_ROOT/bootstrap/libblood_runtime_blood.a
 ./tests/diff/run_diff.sh
 ```
 
+GitHub Actions (`.github/workflows/ci.yml`) runs the same four commands on `ubuntu-latest`. The differential harness uses `pawl` from `pawl-gate==0.6.0` and loads `examples/demo` from `PAWL_SRC`, a local checkout, or a clone of Pawl `beff5e371a`.
+
 Unit tests use `panic()`, not `assert!` (`assert!` is a no-op in this Blood revision). Parsers keep cursor state in structs and do not `perform` per token.
 
 ## Usage
