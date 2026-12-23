@@ -41,6 +41,9 @@ deep handler RealFs for effects.Fs {
         *out = sys.realpath_string(path);
         resume(out.len() > 0)
     }
+    op mkdir_p(path) {
+        resume(sys.mkdir_p(path))
+    }
 }
 
 deep handler RealProc for effects.Proc {

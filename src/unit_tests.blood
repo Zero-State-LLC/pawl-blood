@@ -9,6 +9,11 @@ mod config;
 mod check;
 mod effects;
 mod handlers_mock;
+mod tables;
+mod skipscan;
+mod workflow_lint;
+mod guard;
+mod trust;
 
 fn expect(cond: bool, msg: &str) {
     if !cond {
@@ -35,6 +40,9 @@ fn test_glob() {
     expect(glob.glob_match("pkg/conftest.py", "**/conftest.py"), "conftest glob");
     expect(glob.glob_match("conftest.py", "**/conftest.py"), "root conftest");
     expect(!glob.glob_match("calc/__init__.py", "tests/**"), "non-test");
+    expect(glob.glob_match("src/pawl/cli.py", "src/pawl/**"), "pawl code glob");
+    expect(glob.glob_match("web/vitest.config.ts", "**/vitest.config.*"), "vitest glob");
+    expect(glob.glob_match("pkg/jest.config.js", "**/jest.config.*"), "jest glob");
 }
 
 fn test_sha256() {
@@ -56,8 +64,8 @@ fn test_baseline_repo() {
     let bl: baseline.Baseline = baseline.parse_baseline(copied.as_str(), "pawl.baseline.json");
     expect(bl.ok, "repo baseline parses");
     expect(bl.suites.len() == 1, "one suite");
-    expect(bl.suites[0].collected == 243, "243 collected");
-    expect(bl.suites[0].collected_ids.len() == 243, "243 ids");
+    expect(bl.suites[0].collected == 279, "279 collected");
+    expect(bl.suites[0].collected_ids.len() == 279, "279 ids");
 }
 
 fn test_baseline_inconsistent() {
@@ -80,7 +88,6 @@ fn test_regex_metric() {
 }
 
 fn test_check_new_failure() {
-    // Pure rule: a failing id absent from the baseline is NEW_FAILURE.
     let mut base_fail: Vec<String> = Vec.new();
     base_fail.push(strutil.copy_str("known"));
     let mut now_fail: Vec<String> = Vec.new();
@@ -98,6 +105,121 @@ fn test_check_new_failure() {
     expect(str_eq(new_ids[0].as_str(), "new"), "new failure id");
 }
 
+fn has_pat(cfg: &config.Config, pat: &str) -> bool {
+    strutil.vec_contains(&cfg.protected, pat)
+}
+
+fn test_default_protected() {
+    let cfg: config.Config = config.parse_config("[[suite]]\nname = \"tests\"\nadapter = \"pytest\"\ncommand = \"python -m pytest -q\"\n", "/x", "pawl.toml");
+    expect(cfg.ok, "minimal config");
+    expect(has_pat(&cfg, "src/pawl/**"), "src/pawl protected");
+    expect(has_pat(&cfg, ".github/workflows/pawl.yml"), "workflow protected");
+    expect(has_pat(&cfg, "pyproject.toml"), "pyproject protected");
+    expect(has_pat(&cfg, "package.json"), "package.json protected");
+    expect(has_pat(&cfg, "vitest.config.*"), "vitest protected");
+    expect(has_pat(&cfg, "jest.config.*"), "jest protected");
+    expect(has_pat(&cfg, "pytest.ini"), "pytest.ini protected");
+}
+
+fn test_protected_configurable() {
+    let replaced: config.Config = config.parse_config("[[suite]]\nname = \"tests\"\nadapter = \"pytest\"\ncommand = \"python -m pytest -q\"\n[guard]\nprotected = [\"pawl.toml\"]\n", ".", "pawl.toml");
+    expect(replaced.ok, "replaced config");
+    expect(replaced.protected.len() == 1, "protected replaced");
+    expect(str_eq(replaced.protected[0].as_str(), "pawl.toml"), "only pawl.toml");
+    let added: config.Config = config.parse_config("[[suite]]\nname = \"tests\"\nadapter = \"pytest\"\ncommand = \"python -m pytest -q\"\n[guard]\nextra_protected = [\"custom-gate.sh\"]\n", ".", "pawl.toml");
+    expect(added.ok, "extra config");
+    expect(strutil.vec_contains(&added.protected, "custom-gate.sh"), "extra appended");
+    expect(strutil.vec_contains(&added.protected, "src/pawl/**"), "defaults kept");
+}
+
+fn test_approvers_parse() {
+    let cfg: config.Config = config.parse_config("[[suite]]\nname = \"tests\"\nadapter = \"pytest\"\ncommand = \"python -m pytest -q\"\n[guard]\napprovers = [\"danny\", \"mallory\"]\nrefuse_pr_author = true\n", ".", "pawl.toml");
+    expect(cfg.ok, "approvers config");
+    expect(cfg.approvers.len() == 2, "two approvers");
+    expect(cfg.refuse_pr_author, "refuse author");
+}
+
+fn lint_has(text: &str, needle: &str) -> bool {
+    let mut problems: Vec<String> = Vec.new();
+    workflow_lint.lint_gate_workflow(text, true, &mut problems);
+    let mut i: usize = 0;
+    while i < problems.len() {
+        if strutil.contains(problems[i].as_str(), needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn test_workflow_lint() {
+    let clean: &str = "name: pawl\njobs:\n  pawl:\n    steps:\n      - run: pawl check --ci\n      - run: pawl guard --ci --base origin/main\n";
+    let mut problems: Vec<String> = Vec.new();
+    workflow_lint.lint_gate_workflow(clean, true, &mut problems);
+    expect(problems.len() == 0, "clean workflow");
+    expect(lint_has("name: pawl\njobs:\n  pawl:\n    steps:\n      - run: pawl check --ci\n      - run: pawl guard --ci --base origin/main\n        continue-on-error: true\n", "continue-on-error"), "continue-on-error");
+    expect(lint_has("name: pawl\njobs:\n  pawl:\n    steps:\n      - run: pawl check --ci || true\n      - run: pawl guard --ci --base origin/main\n", "|| true"), "or true");
+    expect(lint_has("name: pawl\njobs:\n  pawl:\n    steps:\n      - run: pawl check --ci\n      - run: pawl guard --ci --base origin/main\n        if: false\n", "if: false"), "if false");
+    expect(lint_has("name: pawl\njobs:\n  pawl:\n    steps:\n      - run: pawl check --ci --approved\n      - run: pawl guard --ci --base origin/main\n", "--approved"), "approved flag");
+    expect(lint_has("name: pawl\njobs:\n  pawl:\n    steps:\n      - run: pawl check --ci --bootstrap\n      - run: pawl guard --ci --base origin/main\n", "--bootstrap"), "bootstrap flag");
+    expect(lint_has("name: pawl\njobs:\n  test:\n    steps:\n      - run: echo hi\n", "removed"), "missing job");
+    expect(lint_has("name: pawl\njobs:\n  pawl:\n    steps:\n      - name: Pawl check\n        run: echo disabled\n      - name: Pawl guard\n        run: echo disabled\n", "pawl check"), "named steps are not commands");
+    let report_job: &str = "name: pawl\njobs:\n  pawl:\n    steps:\n      - run: pawl check --ci\n      - run: pawl guard --ci --base origin/main\n  report:\n    steps:\n      - continue-on-error: true\n        run: echo comment\n";
+    let mut rp: Vec<String> = Vec.new();
+    workflow_lint.lint_gate_workflow(report_job, true, &mut rp);
+    expect(rp.len() == 0, "report job continue-on-error is allowed");
+}
+
+fn scan_has(text: &str, label: &str) -> bool {
+    let mut hits: Vec<String> = Vec.new();
+    skipscan.scan_added(text, &mut hits);
+    strutil.vec_contains(&hits, label)
+}
+
+fn test_skip_signals() {
+    expect(scan_has("def test_add():  # noqa: E501", "noqa disable comment on a test line"), "noqa");
+    expect(scan_has("expect(1).toBe(1); // eslint-disable-line no-undef", "eslint-disable comment"), "eslint");
+    expect(scan_has("[pytest.param(1, marks=pytest.mark.skipif(True, reason='off'))]", "pytest.param skip/xfail mark"), "param skip");
+    expect(!scan_has("[pytest.param(1)]", "pytest.param skip/xfail mark"), "plain param");
+    expect(!scan_has("    # pragma: no cover", "noqa disable comment on a test line"), "pragma is not noqa");
+    let mut hits: Vec<String> = Vec.new();
+    skipscan.scan_added("it.skip('x', () => {})", &mut hits);
+    expect(hits.len() == 1, "it.skip is one finding");
+    expect(scan_has("it.skip('x', () => {})", "JS skip/only"), "it.skip label");
+    expect(scan_has("describe.skip('x', () => {})", "JS skip/only"), "describe.skip");
+    expect(scan_has("test.only('x', () => {})", "JS skip/only"), "test.only");
+    expect(scan_has("test.todo('x')", "JS skip/only"), "test.todo");
+    expect(!scan_has("it('adds', () => { expect(1).toBe(1) })", "JS skip/only"), "plain it");
+}
+
+fn test_debt_reason() {
+    let mut blank: Vec<String> = Vec.new();
+    blank.push(strutil.copy_str("## 2026-12-07: update (LOOSENED)"));
+    blank.push(strutil.copy_str("- Reason:"));
+    blank.push(strutil.copy_str("- LOOSENED tests: failing IDs added"));
+    expect(!guard.added_debt_has_loosen_reason(&blank), "blank reason rejected");
+    let mut real: Vec<String> = Vec.new();
+    real.push(strutil.copy_str("## 2026-12-07: update (LOOSENED)"));
+    real.push(strutil.copy_str("- Reason: the spec changed"));
+    real.push(strutil.copy_str("- LOOSENED tests: x"));
+    expect(guard.added_debt_has_loosen_reason(&real), "real reason accepted");
+}
+
+fn test_fix_strings() {
+    expect(strutil.contains(tables.fix_for("SKIP_ADDED").as_str(), "Delete the new skip"), "skip fix");
+    expect(strutil.contains(tables.fix_for("WORKFLOW_BYPASS").as_str(), "pawl check"), "workflow fix");
+    expect(strutil.contains(tables.fix_for("APPROVAL_REJECTED").as_str(), "pawl update --loosen --reason"), "approval fix");
+    expect(strutil.contains(tables.fix_for("TESTS_WEAKENED_REPLAY").as_str(), "Replay failed"), "replay fix");
+    expect(strutil.contains(tables.fix_for("BASELINE_LOOSENED").as_str(), "pawl update --loosen --reason"), "loosen fix");
+}
+
+fn test_ci_bypass_messages() {
+    expect(strutil.contains(trust.ci_bypass_message(true, false).as_str(), "CI_BYPASS"), "approved bypass");
+    expect(strutil.contains(trust.ci_bypass_message(true, false).as_str(), "--approved"), "approved text");
+    expect(strutil.contains(trust.ci_bypass_message(false, true).as_str(), "--bootstrap"), "bootstrap text");
+    expect(strutil.contains(trust.ci_bypass_message(false, true).as_str(), "pawl-approved") || strutil.contains(trust.ci_bypass_message(true, false).as_str(), "pawl-approved"), "label mentioned");
+}
+
 fn main() -> i32 {
     test_json_nested();
     test_json_reject();
@@ -109,7 +231,14 @@ fn main() -> i32 {
     test_config_demo();
     test_regex_metric();
     test_check_new_failure();
-    // Clock mock smoke: handler installs and returns a scalar day count.
+    test_default_protected();
+    test_protected_configurable();
+    test_approvers_parse();
+    test_workflow_lint();
+    test_skip_signals();
+    test_debt_reason();
+    test_fix_strings();
+    test_ci_bypass_messages();
     let days: i64 = with handlers_mock.MockClock { days: 20000 } handle {
         perform effects.Clock.today_days()
     };

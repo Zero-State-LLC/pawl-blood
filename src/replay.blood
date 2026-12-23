@@ -1,0 +1,398 @@
+// Replay base-branch tests in a temporary git worktree. Cleanup runs on every path.
+
+mod strutil;
+mod config;
+mod baseline;
+mod check;
+mod gitutil;
+mod effects;
+mod sys;
+
+fn clone_ids(v: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < v.len() {
+        out.push(strutil.copy_string(&v[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn file_of_id(id: &str) -> String {
+    let idx: i32 = strutil.index_of(id, "::");
+    if idx < 0 {
+        return strutil.copy_str(id);
+    }
+    strutil.substr(id, 0, idx as usize)
+}
+
+fn is_pytest_test_file(path: &str) -> bool {
+    if !strutil.ends_with(path, ".py") {
+        return false;
+    }
+    let name: String = strutil.basename(path);
+    strutil.starts_with(name.as_str(), "test_") || strutil.ends_with(name.as_str(), "_test.py")
+}
+
+fn pytest_base(command: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < command.len() {
+        let part: String = strutil.copy_string(&command[i]);
+        let skip: bool = i > 0 && !strutil.starts_with(part.as_str(), "-")
+            && (strutil.ends_with(part.as_str(), ".py") || strutil.contains(part.as_str(), "/")
+                || str_eq(part.as_str(), "tests") || str_eq(part.as_str(), "test") || str_eq(part.as_str(), "."));
+        if !skip {
+            out.push(part);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn filter_ids(ids: &Vec<String>, files: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < ids.len() {
+        let f: String = file_of_id(ids[i].as_str());
+        if strutil.vec_contains(files, f.as_str()) {
+            out.push(strutil.copy_string(&ids[i]));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn cleanup_worktree(top: &str, wt: &str, tmp: &str) / {effects.Fs, effects.Git} {
+    if wt.as_bytes().len() > 0 {
+        let mut args: Vec<String> = Vec.new();
+        args.push(strutil.copy_str("worktree"));
+        args.push(strutil.copy_str("remove"));
+        args.push(strutil.copy_str("--force"));
+        args.push(strutil.copy_str(wt));
+        let mut out: String = String.new();
+        perform effects.Git.run(top, &args, &mut out);
+    }
+    if tmp.as_bytes().len() > 0 {
+        perform effects.Fs.remove_tree(tmp);
+    }
+    let mut prune: Vec<String> = Vec.new();
+    prune.push(strutil.copy_str("worktree"));
+    prune.push(strutil.copy_str("prune"));
+    let mut pout: String = String.new();
+    perform effects.Git.run(top, &prune, &mut pout);
+}
+
+fn copy_file(src: &str, dst: &str) -> bool / {effects.Fs} {
+    let parent: String = strutil.parent_dir(dst);
+    if parent.len() > 0 {
+        perform effects.Fs.mkdir_p(parent.as_str());
+    }
+    let mut text: String = String.new();
+    if perform effects.Fs.read(src, &mut text) != 0 {
+        return false;
+    }
+    perform effects.Fs.write(dst, text.as_str())
+}
+
+fn write_text(dst: &str, text: &str) -> bool / {effects.Fs} {
+    let parent: String = strutil.parent_dir(dst);
+    if parent.len() > 0 {
+        perform effects.Fs.mkdir_p(parent.as_str());
+    }
+    perform effects.Fs.write(dst, text)
+}
+
+fn weakened(code: &str) -> bool {
+    str_eq(code, "NEW_FAILURE") || str_eq(code, "MISSING_TESTS") || str_eq(code, "NEWLY_SKIPPED") || str_eq(code, "COLLECTION_DROP")
+}
+
+fn join_paths(paths: &Vec<String>) -> String {
+    let mut out: String = String.new();
+    let mut n: usize = paths.len();
+    if n > 5 { n = 5; }
+    let mut i: usize = 0;
+    while i < n {
+        if i > 0 { out.push_str(", "); }
+        out.push_str(paths[i].as_str());
+        i = i + 1;
+    }
+    out
+}
+
+pub struct ReplayFinding {
+    rule: String,
+    severity: String,
+    path: String,
+    message: String,
+    ids: Vec<String>,
+}
+
+fn one(rule: &str, severity: &str, path: &str, message: &str, ids: Vec<String>) -> ReplayFinding {
+    ReplayFinding {
+        rule: strutil.copy_str(rule),
+        severity: strutil.copy_str(severity),
+        path: strutil.copy_str(path),
+        message: strutil.copy_str(message),
+        ids: ids,
+    }
+}
+
+fn narrow(cfg: &config.Config, base: &baseline.Baseline, paths: &Vec<String>, ncfg: &mut config.Config, nbase: &mut baseline.Baseline) -> bool {
+    if paths.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < paths.len() {
+        if !is_pytest_test_file(paths[i].as_str()) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < cfg.suites.len() {
+        if !str_eq(cfg.suites[i].adapter.as_str(), "pytest") {
+            return false;
+        }
+        let idx: i32 = baseline.find_suite(base, cfg.suites[i].name.as_str());
+        if idx < 0 || !str_eq(base.suites[idx as usize].identity.as_str(), "ids") {
+            return false;
+        }
+        i = i + 1;
+    }
+    *ncfg = config.clone_config(cfg);
+    ncfg.metrics = Vec.new();
+    ncfg.suites = Vec.new();
+    nbase.ok = true;
+    nbase.err = String.new();
+    nbase.suites = Vec.new();
+    nbase.metrics = Vec.new();
+    nbase.quarantine = Vec.new();
+    nbase.updated = strutil.copy_string(&base.updated);
+    let mut covered: i32 = 0;
+    i = 0;
+    while i < cfg.suites.len() {
+        let idx: i32 = baseline.find_suite(base, cfg.suites[i].name.as_str());
+        let mut prefix: String = String.new();
+        if !str_eq(cfg.suites[i].cwd.as_str(), ".") {
+            prefix = strutil.copy_string(&cfg.suites[i].cwd);
+            prefix.push(47 as char);
+        }
+        let mut files: Vec<String> = Vec.new();
+        let mut p: usize = 0;
+        while p < paths.len() {
+            if prefix.len() == 0 || strutil.starts_with(paths[p].as_str(), prefix.as_str()) {
+                let rel: String = if prefix.len() == 0 {
+                    strutil.copy_string(&paths[p])
+                } else {
+                    strutil.substr(paths[p].as_str(), prefix.as_bytes().len(), paths[p].as_bytes().len())
+                };
+                let mut marker: String = strutil.copy_string(&rel);
+                marker.push_str("::");
+                let mut hit: bool = false;
+                let mut k: usize = 0;
+                while k < base.suites[idx as usize].collected_ids.len() {
+                    if strutil.starts_with(base.suites[idx as usize].collected_ids[k].as_str(), marker.as_str()) {
+                        hit = true;
+                    }
+                    k = k + 1;
+                }
+                if hit {
+                    if !strutil.vec_contains(&files, rel.as_str()) {
+                        files.push(rel);
+                    }
+                    covered = covered + 1;
+                }
+            }
+            p = p + 1;
+        }
+        if files.len() > 0 {
+            strutil.sort_strings(&mut files);
+            let mut suite: config.SuiteCfg = config.clone_suite(&cfg.suites[i]);
+            suite.command = pytest_base(&cfg.suites[i].command);
+            let mut f: usize = 0;
+            while f < files.len() {
+                suite.command.push(strutil.copy_string(&files[f]));
+                f = f + 1;
+            }
+            suite.check_orders = 1;
+            ncfg.suites.push(suite);
+            let collected: Vec<String> = filter_ids(&base.suites[idx as usize].collected_ids, &files);
+            nbase.suites.push(baseline.SuiteBase {
+                name: strutil.copy_string(&base.suites[idx as usize].name),
+                failing_ids: filter_ids(&base.suites[idx as usize].failing_ids, &files),
+                collected: collected.len() as i32,
+                collected_ids: collected,
+                skipped_ids: filter_ids(&base.suites[idx as usize].skipped_ids, &files),
+                identity: strutil.copy_str("ids"),
+                confirmed_orders: 1,
+                order_dependent: filter_ids(&base.suites[idx as usize].order_dependent, &files),
+            });
+        }
+        i = i + 1;
+    }
+    covered == (paths.len() as i32) && ncfg.suites.len() > 0
+}
+
+fn force_one_order(cfg: &mut config.Config) {
+    let mut i: usize = 0;
+    while i < cfg.suites.len() {
+        cfg.suites[i].check_orders = 1;
+        i = i + 1;
+    }
+    cfg.metrics = Vec.new();
+}
+
+fn collect_weakened(report: &check.CheckReport, paths: &Vec<String>, out: &mut Vec<ReplayFinding>) {
+    let mut i: usize = 0;
+    while i < report.problems.len() {
+        if weakened(report.problems[i].code.as_str()) {
+            let mut msg: String = strutil.copy_str("the original tests fail on this code (");
+            msg.push_str(report.problems[i].code.as_str());
+            msg.push_str(": ");
+            msg.push_str(report.problems[i].message.as_str());
+            msg.push(41 as char);
+            out.push(one("TESTS_WEAKENED_REPLAY", "block", join_paths(paths).as_str(), msg.as_str(), clone_ids(&report.problems[i].ids)));
+        }
+        i = i + 1;
+    }
+}
+
+pub fn replay_base_tests(cfg: &config.Config, mb: &str, paths: &Vec<String>, ci: bool, today_days: i64, findings: &mut Vec<ReplayFinding>, err: &mut String) -> bool / {effects.Fs, effects.Proc, effects.Git, effects.Clock} {
+    let mut top: String = String.new();
+    if !gitutil.toplevel(cfg.root.as_str(), &mut top) {
+        *err = strutil.copy_str("git rev-parse --show-toplevel failed");
+        return false;
+    }
+    let mut pre: String = String.new();
+    gitutil.prefix(cfg.root.as_str(), &mut pre);
+    let mut bl_rel: String = strutil.copy_string(&pre);
+    bl_rel.push_str(cfg.baseline.as_str());
+    let mut base_bl_text: String = String.new();
+    if !gitutil.show(top.as_str(), mb, bl_rel.as_str(), &mut base_bl_text) {
+        findings.push(one("REPLAY_SKIPPED", "warn", "", "no baseline on the base branch", Vec.new()));
+        return true;
+    }
+    let mut tmp: String = String.new();
+    if !perform effects.Fs.mkdtemp(&mut tmp) {
+        *err = strutil.copy_str("could not create replay directory");
+        return false;
+    }
+    let mut wt: String = strutil.join_slash(tmp.as_str(), "wt");
+    let mut args: Vec<String> = Vec.new();
+    args.push(strutil.copy_str("worktree"));
+    args.push(strutil.copy_str("add"));
+    args.push(strutil.copy_str("--detach"));
+    args.push(strutil.copy_string(&wt));
+    args.push(strutil.copy_str("HEAD"));
+    let mut gout: String = String.new();
+    let gcode: i32 = perform effects.Git.run(top.as_str(), &args, &mut gout);
+    if gcode != 0 {
+        cleanup_worktree(top.as_str(), wt.as_str(), tmp.as_str());
+        *err = strutil.copy_str("could not create replay worktree");
+        return false;
+    }
+    let mut statuses: Vec<String> = Vec.new();
+    let mut changed: Vec<String> = Vec.new();
+    gitutil.changed_files(top.as_str(), "HEAD", &mut statuses, &mut changed);
+    let mut i: usize = 0;
+    while i < changed.len() {
+        let dst: String = strutil.join_slash(wt.as_str(), changed[i].as_str());
+        if str_eq(statuses[i].as_str(), "D") {
+            perform effects.Fs.remove_tree(dst.as_str());
+        } else {
+            let src: String = strutil.join_slash(top.as_str(), changed[i].as_str());
+            if perform effects.Fs.is_file(src.as_str()) {
+                copy_file(src.as_str(), dst.as_str());
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < paths.len() {
+        let mut content: String = String.new();
+        if gitutil.show(top.as_str(), mb, paths[i].as_str(), &mut content) {
+            let dst: String = strutil.join_slash(wt.as_str(), paths[i].as_str());
+            write_text(dst.as_str(), content.as_str());
+        }
+        i = i + 1;
+    }
+    let mut replay_cfg: config.Config = config.clone_config(cfg);
+    if pre.len() > 0 {
+        replay_cfg.root = strutil.join_slash(wt.as_str(), pre.as_str());
+        // prefix includes trailing slash; join_slash adds another if needed
+        if strutil.ends_with(pre.as_str(), "/") {
+            replay_cfg.root = strutil.copy_string(&wt);
+            replay_cfg.root.push(47 as char);
+            replay_cfg.root.push_str(strutil.substr(pre.as_str(), 0, pre.as_bytes().len() - 1).as_str());
+        }
+    } else {
+        replay_cfg.root = strutil.copy_string(&wt);
+    }
+    force_one_order(&mut replay_cfg);
+    let base: baseline.Baseline = baseline.parse_baseline(base_bl_text.as_str(), "base baseline");
+    if !base.ok {
+        cleanup_worktree(top.as_str(), wt.as_str(), tmp.as_str());
+        *err = strutil.copy_string(&base.err);
+        return false;
+    }
+    let mut rel_paths: Vec<String> = Vec.new();
+    i = 0;
+    while i < paths.len() {
+        if pre.len() == 0 {
+            rel_paths.push(strutil.copy_string(&paths[i]));
+        } else if strutil.starts_with(paths[i].as_str(), pre.as_str()) {
+            rel_paths.push(strutil.substr(paths[i].as_str(), pre.as_bytes().len(), paths[i].as_bytes().len()));
+        }
+        i = i + 1;
+    }
+    let mut ncfg: config.Config = config.clone_config(&replay_cfg);
+    let mut nbase: baseline.Baseline = baseline.Baseline {
+        ok: true, err: String.new(), suites: Vec.new(), metrics: Vec.new(), quarantine: Vec.new(), updated: String.new(),
+    };
+    let can_narrow: bool = rel_paths.len() == paths.len() && narrow(&replay_cfg, &base, &rel_paths, &mut ncfg, &mut nbase);
+    let mut used_narrow: bool = false;
+    let mut report: check.CheckReport = check.CheckReport {
+        status: strutil.copy_str("pass"), error: String.new(), exit_code: 0, problems: Vec.new(), notes: Vec.new(),
+        suite_names: Vec.new(), suite_failures: Vec.new(), suite_base_failures: Vec.new(),
+        suite_collected: Vec.new(), suite_base_collected: Vec.new(),
+        metric_names: Vec.new(), metric_values: Vec.new(), metric_baselines: Vec.new(), metric_dirs: Vec.new(),
+        config_source: String.new(),
+    };
+    if can_narrow {
+        ncfg.root = strutil.copy_string(&replay_cfg.root);
+        let nreport: check.CheckReport = check.run_check(&ncfg, &nbase, ci, false, today_days);
+        if nreport.exit_code != 2 {
+            let mut weak: bool = false;
+            let mut k: usize = 0;
+            while k < nreport.problems.len() {
+                if weakened(nreport.problems[k].code.as_str()) { weak = true; }
+                k = k + 1;
+            }
+            if !weak {
+                report = nreport;
+                used_narrow = true;
+            }
+        }
+    }
+    if !used_narrow {
+        report = check.run_check(&replay_cfg, &base, ci, false, today_days);
+    }
+    cleanup_worktree(top.as_str(), wt.as_str(), tmp.as_str());
+    if report.exit_code == 2 {
+        *err = strutil.copy_string(&report.error);
+        return false;
+    }
+    collect_weakened(&report, paths, findings);
+    if findings.len() == 0 {
+        let mut msg: String = strutil.copy_str("original tests still pass on this code (replayed ");
+        if used_narrow {
+            msg.push_str(strutil.i64_to_string(paths.len() as i64).as_str());
+            msg.push_str(" changed test file(s))");
+        } else {
+            msg.push_str("full suite)");
+        }
+        findings.push(one("REPLAY_PASSED", "info", join_paths(paths).as_str(), msg.as_str(), Vec.new()));
+    }
+    true
+}

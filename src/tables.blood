@@ -1,4 +1,4 @@
-// Data tables for guard rules. A 0.6.0 bump should mostly edit these lists.
+// Data tables for guard rules, skip labels, and per-finding fix strings.
 
 mod strutil;
 
@@ -34,4 +34,75 @@ pub fn skip_labels() -> Vec<String> {
     v.push(strutil.copy_str("unittest skip"));
     v.push(strutil.copy_str("unittest skipTest"));
     v
+}
+
+pub fn default_fix() -> String {
+    strutil.copy_str("Fix the finding, or run 'pawl escalate' and stop.")
+}
+
+pub fn fix_for(rule: &str) -> String {
+    if str_eq(rule, "SKIP_ADDED") {
+        return strutil.copy_str("Delete the new skip, xfail, noqa, or eslint-disable. Skipping a test needs a human.");
+    }
+    if str_eq(rule, "TEST_DELETED") {
+        return strutil.copy_str("Restore the test file. Removing tests needs 'pawl update --loosen --reason \"why\"' and a human pawl-approved label.");
+    }
+    if str_eq(rule, "TEST_MODIFIED") {
+        return strutil.copy_str("Restore the changed test lines. If the spec changed, run 'pawl escalate \"what conflicts\" --test <id>' and stop.");
+    }
+    if str_eq(rule, "TEST_SHADOWED") {
+        return strutil.copy_str("Rename or remove the duplicate test so the first one still runs.");
+    }
+    if str_eq(rule, "PROTECTED_CHANGED") {
+        return strutil.copy_str("Revert the gate file, or ask a listed approver who is not the pull request author to apply the pawl-approved label to this commit.");
+    }
+    if str_eq(rule, "BASELINE_LOOSENED") {
+        return strutil.copy_str("Revert the baseline, or run 'pawl update --loosen --reason \"why\"' so the debt log records the reason, then get a human pawl-approved label.");
+    }
+    if str_eq(rule, "BASELINE_TIGHTENED") {
+        return strutil.copy_str("Commit the tighter baseline. A tightening does not need approval.");
+    }
+    if str_eq(rule, "DEBT_LOG_REWRITTEN") {
+        return strutil.copy_str("Restore the deleted debt-log lines. The log is append-only.");
+    }
+    if str_eq(rule, "DEBT_LOG_CHANGED") {
+        return strutil.copy_str("No action. An append to the debt log is allowed.");
+    }
+    if str_eq(rule, "ESCALATION_OPEN") {
+        return strutil.copy_str("Stop. A human resolves the escalation in .pawl/ESCALATIONS.md.");
+    }
+    if str_eq(rule, "ESCALATION_RESOLVED") {
+        return strutil.copy_str("Leave the escalation open. A human closes it and applies the pawl-approved label.");
+    }
+    if str_eq(rule, "HOOK_TAMPER") {
+        return strutil.copy_str("Remove the pytest hook or plugin injection.");
+    }
+    if str_eq(rule, "TEST_CONFIG_CHANGED") {
+        return strutil.copy_str("Revert the runner or coverage setting. Deselecting tests needs a human label.");
+    }
+    if str_eq(rule, "SUSPICIOUS_CODE") {
+        return strutil.copy_str("Remove the test-detection, stack inspection, or always-true comparison.");
+    }
+    if str_eq(rule, "SPEC_AUTHORITY_CHANGED") {
+        return strutil.copy_str("Revert the contract edit, or ask a human to apply the pawl-approved label to this commit.");
+    }
+    if str_eq(rule, "SPEC_AUTHORITY_MOVED") {
+        return strutil.copy_str("Run 'pawl contracts update' if the registry should follow the move.");
+    }
+    if str_eq(rule, "TESTS_WEAKENED_REPLAY") {
+        return strutil.copy_str("Restore the original assertions. Replay failed, so the edit weakened the tests.");
+    }
+    if str_eq(rule, "REPLAY_SKIPPED") {
+        return strutil.copy_str("Add a baseline on the base branch, then re-run 'pawl guard --replay'.");
+    }
+    if str_eq(rule, "REPLAY_PASSED") {
+        return strutil.copy_str("No action. The original tests still pass.");
+    }
+    if str_eq(rule, "WORKFLOW_BYPASS") {
+        return strutil.copy_str("Put 'pawl check' and 'pawl guard' back in the pawl job and remove continue-on-error, '|| true', 'if: false', '--approved', and '--bootstrap' from that job.");
+    }
+    if str_eq(rule, "APPROVAL_REJECTED") {
+        return strutil.copy_str("Run 'pawl update --loosen --reason \"why\"' so the debt log records the reason, then have a listed approver apply the pawl-approved label to this commit.");
+    }
+    default_fix()
 }

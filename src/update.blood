@@ -1,0 +1,672 @@
+// Write the baseline. Tightening is free; loosening needs --loosen and a reason.
+
+mod strutil;
+mod json;
+mod config;
+mod baseline;
+mod adapters_pytest;
+mod metrics;
+mod effects;
+mod sys;
+mod trust;
+
+pub struct Delta {
+    tightened: Vec<String>,
+    loosened: Vec<String>,
+    od_suites: Vec<String>,
+    od_ids: Vec<String>,
+}
+
+pub struct UpdateResult {
+    status: String,
+    exit_code: i32,
+    error: String,
+    message: String,
+    delta: Delta,
+}
+
+fn empty_delta() -> Delta {
+    Delta {
+        tightened: Vec.new(),
+        loosened: Vec.new(),
+        od_suites: Vec.new(),
+        od_ids: Vec.new(),
+    }
+}
+
+fn clone_ids(v: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < v.len() {
+        out.push(strutil.copy_string(&v[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn failing_of(run: &adapters_pytest.SuiteRun) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < run.ids.len() {
+        if str_eq(run.outcomes[i].as_str(), "failed") {
+            out.push(strutil.copy_string(&run.ids[i]));
+        }
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut out);
+    out
+}
+
+fn skipped_of(run: &adapters_pytest.SuiteRun) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < run.ids.len() {
+        if str_eq(run.outcomes[i].as_str(), "skipped") {
+            out.push(strutil.copy_string(&run.ids[i]));
+        }
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut out);
+    out
+}
+
+fn xor_ids(a: &Vec<String>, b: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < a.len() {
+        if !strutil.vec_contains(b, a[i].as_str()) {
+            out.push(strutil.copy_string(&a[i]));
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.len() {
+        if !strutil.vec_contains(a, b[i].as_str()) {
+            if !strutil.vec_contains(&out, b[i].as_str()) {
+                out.push(strutil.copy_string(&b[i]));
+            }
+        }
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut out);
+    out
+}
+
+fn short_ids(ids: &Vec<String>) -> String {
+    let mut sorted: Vec<String> = clone_ids(ids);
+    strutil.sort_strings(&mut sorted);
+    let mut out: String = String.new();
+    let mut n: usize = sorted.len();
+    let mut extra: usize = 0;
+    if n > 8 {
+        extra = n - 8;
+        n = 8;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if i > 0 { out.push_str(", "); }
+        out.push_str(sorted[i].as_str());
+        i = i + 1;
+    }
+    if extra > 0 {
+        out.push_str(" (+");
+        out.push_str(strutil.i64_to_string(extra as i64).as_str());
+        out.push_str(" more)");
+    }
+    out
+}
+
+fn default_orders(suite: &config.SuiteCfg) -> i32 {
+    if str_eq(suite.adapter.as_str(), "pytest") { 2 } else { 1 }
+}
+
+fn order_label(index: i32) -> String {
+    if index == 0 { strutil.copy_str("default") }
+    else if index == 1 { strutil.copy_str("reverse") }
+    else {
+        let mut s: String = strutil.copy_str("random:");
+        s.push_str(strutil.i64_to_string(index as i64).as_str());
+        s
+    }
+}
+
+fn emit_str_list(out: &mut String, ids: &Vec<String>) {
+    out.push(91 as char);
+    let mut sorted: Vec<String> = clone_ids(ids);
+    strutil.sort_strings(&mut sorted);
+    let mut i: usize = 0;
+    while i < sorted.len() {
+        if i > 0 { out.push_str(", "); }
+        json.escape_into(out, sorted[i].as_str());
+        i = i + 1;
+    }
+    out.push(93 as char);
+}
+
+pub fn dumps_baseline(b: &baseline.Baseline) -> String {
+    let mut out: String = String.new();
+    out.push_str("{\n  \"pawl_baseline\": 1,\n  \"updated\": ");
+    json.escape_into(&mut out, b.updated.as_str());
+    out.push_str(",\n  \"suites\": {\n");
+    let mut names: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < b.suites.len() {
+        names.push(strutil.copy_string(&b.suites[i].name));
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut names);
+    i = 0;
+    while i < names.len() {
+        if i > 0 { out.push_str(",\n"); }
+        let idx: i32 = baseline.find_suite(b, names[i].as_str());
+        let s: baseline.SuiteBase = baseline.SuiteBase {
+            name: strutil.copy_string(&b.suites[idx as usize].name),
+            failing_ids: clone_ids(&b.suites[idx as usize].failing_ids),
+            collected: b.suites[idx as usize].collected,
+            collected_ids: clone_ids(&b.suites[idx as usize].collected_ids),
+            skipped_ids: clone_ids(&b.suites[idx as usize].skipped_ids),
+            identity: strutil.copy_string(&b.suites[idx as usize].identity),
+            confirmed_orders: b.suites[idx as usize].confirmed_orders,
+            order_dependent: clone_ids(&b.suites[idx as usize].order_dependent),
+        };
+        out.push_str("    ");
+        json.escape_into(&mut out, s.name.as_str());
+        out.push_str(": {\n      \"failures\": ");
+        out.push_str(strutil.i64_to_string(s.failing_ids.len() as i64).as_str());
+        out.push_str(",\n      \"failing_ids\": ");
+        emit_str_list(&mut out, &s.failing_ids);
+        out.push_str(",\n      \"collected\": ");
+        out.push_str(strutil.i64_to_string(s.collected as i64).as_str());
+        out.push_str(",\n      \"identity\": ");
+        json.escape_into(&mut out, s.identity.as_str());
+        out.push_str(",\n      \"confirmed_orders\": ");
+        out.push_str(strutil.i64_to_string(s.confirmed_orders as i64).as_str());
+        if str_eq(s.identity.as_str(), "ids") {
+            out.push_str(",\n      \"collected_ids\": ");
+            emit_str_list(&mut out, &s.collected_ids);
+            out.push_str(",\n      \"skipped_ids\": ");
+            emit_str_list(&mut out, &s.skipped_ids);
+        }
+        if s.order_dependent.len() > 0 {
+            out.push_str(",\n      \"order_dependent\": ");
+            emit_str_list(&mut out, &s.order_dependent);
+        }
+        out.push_str("\n    }");
+        i = i + 1;
+    }
+    out.push_str("\n  },\n  \"metrics\": {");
+    let mut mnames: Vec<String> = Vec.new();
+    i = 0;
+    while i < b.metrics.len() {
+        mnames.push(strutil.copy_string(&b.metrics[i].name));
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut mnames);
+    i = 0;
+    while i < mnames.len() {
+        if i > 0 { out.push_str(", "); }
+        let idx: i32 = baseline.find_metric(b, mnames[i].as_str());
+        json.escape_into(&mut out, mnames[i].as_str());
+        out.push_str(": {\"value\": ");
+        out.push_str(strutil.f64_to_g(b.metrics[idx as usize].value).as_str());
+        out.push_str(", \"direction\": ");
+        json.escape_into(&mut out, b.metrics[idx as usize].direction.as_str());
+        out.push(125 as char);
+        i = i + 1;
+    }
+    out.push_str("},\n  \"quarantine\": [");
+    i = 0;
+    while i < b.quarantine.len() {
+        if i > 0 { out.push_str(", "); }
+        out.push_str("{\"suite\": ");
+        json.escape_into(&mut out, b.quarantine[i].suite.as_str());
+        out.push_str(", \"id\": ");
+        json.escape_into(&mut out, b.quarantine[i].test_id.as_str());
+        out.push_str(", \"reason\": ");
+        json.escape_into(&mut out, b.quarantine[i].reason.as_str());
+        out.push_str(", \"expires\": ");
+        json.escape_into(&mut out, b.quarantine[i].expires.as_str());
+        out.push(125 as char);
+        i = i + 1;
+    }
+    out.push_str("]\n}\n");
+    out
+}
+
+fn classify_suite(name: &str, prev: &baseline.SuiteBase, cur: &baseline.SuiteBase, delta: &mut Delta) {
+    let mut added: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < cur.failing_ids.len() {
+        if !strutil.vec_contains(&prev.failing_ids, cur.failing_ids[i].as_str()) {
+            added.push(strutil.copy_string(&cur.failing_ids[i]));
+        }
+        i = i + 1;
+    }
+    let mut fixed: Vec<String> = Vec.new();
+    i = 0;
+    while i < prev.failing_ids.len() {
+        if !strutil.vec_contains(&cur.failing_ids, prev.failing_ids[i].as_str()) {
+            fixed.push(strutil.copy_string(&prev.failing_ids[i]));
+        }
+        i = i + 1;
+    }
+    if added.len() > 0 {
+        let mut m: String = strutil.copy_str(name);
+        m.push_str(": newly failing: ");
+        m.push_str(short_ids(&added).as_str());
+        delta.loosened.push(m);
+    }
+    if fixed.len() > 0 {
+        let mut m: String = strutil.copy_str(name);
+        m.push_str(": fixed: ");
+        m.push_str(short_ids(&fixed).as_str());
+        delta.tightened.push(m);
+    }
+    if cur.collected < prev.collected {
+        let mut m: String = strutil.copy_str(name);
+        m.push_str(": collected ");
+        m.push_str(strutil.i64_to_string(prev.collected as i64).as_str());
+        m.push_str(" -> ");
+        m.push_str(strutil.i64_to_string(cur.collected as i64).as_str());
+        delta.loosened.push(m);
+    } else if cur.collected > prev.collected {
+        let mut m: String = strutil.copy_str(name);
+        m.push_str(": collected ");
+        m.push_str(strutil.i64_to_string(prev.collected as i64).as_str());
+        m.push_str(" -> ");
+        m.push_str(strutil.i64_to_string(cur.collected as i64).as_str());
+        delta.tightened.push(m);
+    }
+    if str_eq(prev.identity.as_str(), "ids") && str_eq(cur.identity.as_str(), "ids") {
+        let mut removed: Vec<String> = Vec.new();
+        i = 0;
+        while i < prev.collected_ids.len() {
+            if !strutil.vec_contains(&cur.collected_ids, prev.collected_ids[i].as_str()) {
+                removed.push(strutil.copy_string(&prev.collected_ids[i]));
+            }
+            i = i + 1;
+        }
+        if removed.len() > 0 {
+            let mut m: String = strutil.copy_str(name);
+            m.push_str(": tests removed: ");
+            m.push_str(short_ids(&removed).as_str());
+            delta.loosened.push(m);
+        }
+        let mut skipped: Vec<String> = Vec.new();
+        i = 0;
+        while i < cur.skipped_ids.len() {
+            if strutil.vec_contains(&prev.collected_ids, cur.skipped_ids[i].as_str())
+                && !strutil.vec_contains(&prev.skipped_ids, cur.skipped_ids[i].as_str()) {
+                skipped.push(strutil.copy_string(&cur.skipped_ids[i]));
+            }
+            i = i + 1;
+        }
+        if skipped.len() > 0 {
+            let mut m: String = strutil.copy_str(name);
+            m.push_str(": newly skipped: ");
+            m.push_str(short_ids(&skipped).as_str());
+            delta.loosened.push(m);
+        }
+    }
+    if str_eq(prev.identity.as_str(), "ids") && str_eq(cur.identity.as_str(), "count") {
+        let mut m: String = strutil.copy_str(name);
+        m.push_str(": identity changed from ids to count");
+        delta.loosened.push(m);
+    }
+}
+
+pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_out: &mut baseline.Baseline, today_days: i64, ci: bool) -> Delta / {effects.Fs, effects.Proc} {
+    let mut delta: Delta = empty_delta();
+    new_out.ok = true;
+    new_out.err = String.new();
+    new_out.suites = Vec.new();
+    new_out.metrics = Vec.new();
+    new_out.quarantine = Vec.new();
+    new_out.updated = sys.days_to_iso(today_days);
+    let mut si: usize = 0;
+    while si < cfg.suites.len() {
+        if cfg.suites[si].ci_only && !ci {
+            if has_old {
+                let idx: i32 = baseline.find_suite(old, cfg.suites[si].name.as_str());
+                if idx >= 0 {
+                    new_out.suites.push(baseline.SuiteBase {
+                        name: strutil.copy_string(&old.suites[idx as usize].name),
+                        failing_ids: clone_ids(&old.suites[idx as usize].failing_ids),
+                        collected: old.suites[idx as usize].collected,
+                        collected_ids: clone_ids(&old.suites[idx as usize].collected_ids),
+                        skipped_ids: clone_ids(&old.suites[idx as usize].skipped_ids),
+                        identity: strutil.copy_string(&old.suites[idx as usize].identity),
+                        confirmed_orders: old.suites[idx as usize].confirmed_orders,
+                        order_dependent: clone_ids(&old.suites[idx as usize].order_dependent),
+                    });
+                }
+            }
+            si = si + 1;
+            continue;
+        }
+        let orders: i32 = default_orders(&cfg.suites[si]);
+        let mut first_ids: Vec<String> = Vec.new();
+        let mut first_outcomes: Vec<String> = Vec.new();
+        let mut main_fail: Vec<String> = Vec.new();
+        let mut od: Vec<String> = Vec.new();
+        let mut oi: i32 = 0;
+        while oi < orders {
+            let run: adapters_pytest.SuiteRun = adapters_pytest.run_pytest(
+                &cfg.suites[si].command, cfg.root.as_str(), cfg.suites[si].cwd.as_str(),
+                cfg.suites[si].timeout, order_label(oi).as_str()
+            );
+            if !run.ok {
+                new_out.ok = false;
+                new_out.err = strutil.copy_string(&run.err);
+                return delta;
+            }
+            let fail_now: Vec<String> = failing_of(&run);
+            if oi == 0 {
+                first_ids = clone_ids(&run.ids);
+                first_outcomes = clone_ids(&run.outcomes);
+                main_fail = clone_ids(&fail_now);
+            } else {
+                let x: Vec<String> = xor_ids(&main_fail, &fail_now);
+                let mut k: usize = 0;
+                while k < x.len() {
+                    if !strutil.vec_contains(&od, x[k].as_str()) {
+                        od.push(strutil.copy_string(&x[k]));
+                    }
+                    k = k + 1;
+                }
+            }
+            oi = oi + 1;
+        }
+        strutil.sort_strings(&mut od);
+        if od.len() > 0 {
+            delta.od_suites.push(strutil.copy_string(&cfg.suites[si].name));
+            delta.od_ids.push(short_ids(&od));
+        }
+        let mut collected_ids: Vec<String> = clone_ids(&first_ids);
+        strutil.sort_strings(&mut collected_ids);
+        let first_run: adapters_pytest.SuiteRun = adapters_pytest.SuiteRun {
+            ids: clone_ids(&first_ids),
+            outcomes: clone_ids(&first_outcomes),
+            exit_code: 0,
+            order: strutil.copy_str("default"),
+            ok: true,
+            err: String.new(),
+        };
+        let sb: baseline.SuiteBase = baseline.SuiteBase {
+            name: strutil.copy_string(&cfg.suites[si].name),
+            failing_ids: failing_of(&first_run),
+            collected: first_ids.len() as i32,
+            collected_ids: collected_ids,
+            skipped_ids: skipped_of(&first_run),
+            identity: strutil.copy_string(&cfg.suites[si].identity),
+            confirmed_orders: orders,
+            order_dependent: od,
+        };
+        if !has_old || baseline.find_suite(old, sb.name.as_str()) < 0 {
+            let mut m: String = strutil.copy_string(&sb.name);
+            m.push_str(": recorded ");
+            m.push_str(strutil.i64_to_string(sb.failing_ids.len() as i64).as_str());
+            m.push_str(" failing, ");
+            m.push_str(strutil.i64_to_string(sb.collected as i64).as_str());
+            m.push_str(" collected (");
+            m.push_str(strutil.i64_to_string(sb.confirmed_orders as i64).as_str());
+            m.push_str(" order(s))");
+            delta.tightened.push(m);
+        } else {
+            let idx: i32 = baseline.find_suite(old, sb.name.as_str());
+            classify_suite(sb.name.as_str(), &old.suites[idx as usize], &sb, &mut delta);
+        }
+        new_out.suites.push(sb);
+        si = si + 1;
+    }
+    si = 0;
+    while si < cfg.metrics.len() {
+        if cfg.metrics[si].ci_only && !ci {
+            if has_old {
+                let idx: i32 = baseline.find_metric(old, cfg.metrics[si].name.as_str());
+                if idx >= 0 {
+                    new_out.metrics.push(baseline.MetricBase {
+                        name: strutil.copy_string(&old.metrics[idx as usize].name),
+                        value: old.metrics[idx as usize].value,
+                        direction: strutil.copy_string(&old.metrics[idx as usize].direction),
+                    });
+                }
+            }
+            si = si + 1;
+            continue;
+        }
+        let mut cwd: String = strutil.copy_string(&cfg.root);
+        if !str_eq(cfg.metrics[si].cwd.as_str(), ".") {
+            cwd = strutil.join_slash(cfg.root.as_str(), cfg.metrics[si].cwd.as_str());
+        }
+        let value: f64 = metrics.measure(&cfg.metrics[si].command, cwd.as_str(), cfg.metrics[si].timeout, cfg.metrics[si].extract.as_str(), cfg.metrics[si].name.as_str());
+        if value < 0.0 {
+            new_out.ok = false;
+            new_out.err = strutil.copy_str("metric command failed");
+            return delta;
+        }
+        if !has_old || baseline.find_metric(old, cfg.metrics[si].name.as_str()) < 0 {
+            new_out.metrics.push(baseline.MetricBase {
+                name: strutil.copy_string(&cfg.metrics[si].name),
+                value: value,
+                direction: strutil.copy_string(&cfg.metrics[si].direction),
+            });
+            let mut m: String = strutil.copy_string(&cfg.metrics[si].name);
+            m.push_str(": recorded ");
+            m.push_str(strutil.f64_to_g(value).as_str());
+            delta.tightened.push(m);
+        } else {
+            let idx: i32 = baseline.find_metric(old, cfg.metrics[si].name.as_str());
+            let before: f64 = old.metrics[idx as usize].value;
+            if !str_eq(old.metrics[idx as usize].direction.as_str(), cfg.metrics[si].direction.as_str()) {
+                new_out.metrics.push(baseline.MetricBase {
+                    name: strutil.copy_string(&cfg.metrics[si].name),
+                    value: value,
+                    direction: strutil.copy_string(&cfg.metrics[si].direction),
+                });
+                let mut m: String = strutil.copy_string(&cfg.metrics[si].name);
+                m.push_str(": direction changed");
+                delta.loosened.push(m);
+            } else {
+                let change: i32 = metrics.metric_delta(cfg.metrics[si].direction.as_str(), value, before, cfg.metrics[si].tolerance);
+                if change == 0 {
+                    new_out.metrics.push(baseline.MetricBase {
+                        name: strutil.copy_string(&old.metrics[idx as usize].name),
+                        value: old.metrics[idx as usize].value,
+                        direction: strutil.copy_string(&old.metrics[idx as usize].direction),
+                    });
+                } else {
+                    new_out.metrics.push(baseline.MetricBase {
+                        name: strutil.copy_string(&cfg.metrics[si].name),
+                        value: value,
+                        direction: strutil.copy_string(&cfg.metrics[si].direction),
+                    });
+                    let mut m: String = strutil.copy_string(&cfg.metrics[si].name);
+                    m.push_str(": ");
+                    m.push_str(strutil.f64_to_g(before).as_str());
+                    m.push_str(" -> ");
+                    m.push_str(strutil.f64_to_g(value).as_str());
+                    if change == 1 { delta.loosened.push(m); } else { delta.tightened.push(m); }
+                }
+            }
+        }
+        si = si + 1;
+    }
+    if has_old {
+        let mut i: usize = 0;
+        while i < old.suites.len() {
+            let mut found: bool = false;
+            let mut j: usize = 0;
+            while j < cfg.suites.len() {
+                if str_eq(cfg.suites[j].name.as_str(), old.suites[i].name.as_str()) { found = true; }
+                j = j + 1;
+            }
+            if !found {
+                let mut m: String = strutil.copy_string(&old.suites[i].name);
+                m.push_str(": removed from the gate");
+                delta.loosened.push(m);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < old.metrics.len() {
+            let mut found: bool = false;
+            let mut j: usize = 0;
+            while j < cfg.metrics.len() {
+                if str_eq(cfg.metrics[j].name.as_str(), old.metrics[i].name.as_str()) { found = true; }
+                j = j + 1;
+            }
+            if !found {
+                let mut m: String = strutil.copy_string(&old.metrics[i].name);
+                m.push_str(": removed from the gate");
+                delta.loosened.push(m);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < old.quarantine.len() {
+            let exp: i64 = sys.iso_to_days(old.quarantine[i].expires.as_str());
+            if exp >= today_days {
+                new_out.quarantine.push(baseline.Quarantine {
+                    suite: strutil.copy_string(&old.quarantine[i].suite),
+                    test_id: strutil.copy_string(&old.quarantine[i].test_id),
+                    reason: strutil.copy_string(&old.quarantine[i].reason),
+                    expires: strutil.copy_string(&old.quarantine[i].expires),
+                });
+            } else {
+                let mut m: String = strutil.copy_str("quarantine expired and removed: ");
+                m.push_str(old.quarantine[i].test_id.as_str());
+                delta.tightened.push(m);
+            }
+            i = i + 1;
+        }
+    }
+    delta
+}
+
+pub fn append_debt_log(path: &str, title: &str, delta: &Delta, reason: &str) -> bool / {effects.Fs, effects.Clock} {
+    let mut existing: String = String.new();
+    if perform effects.Fs.exists(path) {
+        perform effects.Fs.read(path, &mut existing);
+    } else {
+        existing = strutil.copy_str("# Pawl debt log\n\nAppend-only record of every baseline change, newest last. Pawl writes this\nfile. A human reviews every entry marked LOOSENED.\n");
+    }
+    let mut now: String = String.new();
+    perform effects.Clock.now_iso(&mut now);
+    existing.push_str("\n## ");
+    existing.push_str(now.as_str());
+    existing.push_str(": ");
+    existing.push_str(title);
+    if delta.loosened.len() > 0 {
+        existing.push_str(" (LOOSENED)\n");
+    } else {
+        existing.push_str(" (tightened)\n");
+    }
+    if reason.as_bytes().len() > 0 {
+        existing.push_str("- Reason: ");
+        existing.push_str(reason);
+        existing.push(10 as char);
+    }
+    let mut i: usize = 0;
+    while i < delta.loosened.len() {
+        existing.push_str("- LOOSENED ");
+        existing.push_str(delta.loosened[i].as_str());
+        existing.push(10 as char);
+        i = i + 1;
+    }
+    i = 0;
+    while i < delta.tightened.len() {
+        existing.push_str("- tightened ");
+        existing.push_str(delta.tightened[i].as_str());
+        existing.push(10 as char);
+        i = i + 1;
+    }
+    i = 0;
+    while i < delta.od_suites.len() {
+        existing.push_str("- order-dependent in ");
+        existing.push_str(delta.od_suites[i].as_str());
+        existing.push_str(": ");
+        existing.push_str(delta.od_ids[i].as_str());
+        existing.push(10 as char);
+        i = i + 1;
+    }
+    perform effects.Fs.write(path, existing.as_str())
+}
+
+pub fn run_update(cfg: &config.Config, loosen: bool, reason: &str, allow_od: bool, ci_flag: bool, today_days: i64) -> UpdateResult / {effects.Fs, effects.Proc, effects.Clock, effects.Env} {
+    let mut result: UpdateResult = UpdateResult {
+        status: strutil.copy_str("error"),
+        exit_code: 2,
+        error: String.new(),
+        message: String.new(),
+        delta: empty_delta(),
+    };
+    if loosen && (ci_flag || trust.in_ci()) {
+        result.error = strutil.copy_str("CI_BYPASS: --loosen is refused in CI. A human records a loosening with 'pawl update --loosen --reason \"why\"' outside CI.");
+        return result;
+    }
+    let mut bl_path: String = strutil.join_slash(cfg.root.as_str(), cfg.baseline.as_str());
+    let mut old: baseline.Baseline = baseline.Baseline {
+        ok: true, err: String.new(), suites: Vec.new(), metrics: Vec.new(), quarantine: Vec.new(), updated: String.new(),
+    };
+    let mut has_old: bool = false;
+    if perform effects.Fs.exists(bl_path.as_str()) {
+        let mut text: String = String.new();
+        perform effects.Fs.read(bl_path.as_str(), &mut text);
+        old = baseline.parse_baseline(text.as_str(), cfg.baseline.as_str());
+        if !old.ok {
+            result.error = strutil.copy_string(&old.err);
+            return result;
+        }
+        has_old = true;
+        let qerr: String = baseline.quarantine_ok(&old, cfg.quarantine_max_days, today_days, cfg.baseline.as_str());
+        if qerr.len() > 0 {
+            result.error = qerr;
+            return result;
+        }
+    }
+    let mut newb: baseline.Baseline = baseline.Baseline {
+        ok: true, err: String.new(), suites: Vec.new(), metrics: Vec.new(), quarantine: Vec.new(), updated: String.new(),
+    };
+    let ci: bool = ci_flag || trust.in_ci();
+    let delta: Delta = compute(cfg, &old, has_old, &mut newb, today_days, ci);
+    if !newb.ok {
+        result.error = strutil.copy_string(&newb.err);
+        return result;
+    }
+    result.delta = Delta {
+        tightened: clone_ids(&delta.tightened),
+        loosened: clone_ids(&delta.loosened),
+        od_suites: clone_ids(&delta.od_suites),
+        od_ids: clone_ids(&delta.od_ids),
+    };
+    if delta.od_suites.len() > 0 && has_old && !allow_od {
+        result.status = strutil.copy_str("refused");
+        result.exit_code = 1;
+        result.message = strutil.copy_str("refused: results differ between test orders. A baseline must agree under at least two orders. Fix the order dependence, or pass --allow-order-dependent.");
+        return result;
+    }
+    if delta.loosened.len() > 0 && !(loosen && reason.as_bytes().len() > 0) {
+        result.status = strutil.copy_str("refused");
+        result.exit_code = 1;
+        result.message = strutil.copy_str("refused: this update would loosen the baseline. A human must pass --loosen --reason \"...\"; the reason is written to the debt log.");
+        return result;
+    }
+    if delta.loosened.len() == 0 && delta.tightened.len() == 0 && has_old {
+        result.status = strutil.copy_str("unchanged");
+        result.exit_code = 0;
+        result.message = strutil.copy_str("baseline unchanged");
+        return result;
+    }
+    let dumped: String = dumps_baseline(&newb);
+    if !perform effects.Fs.write(bl_path.as_str(), dumped.as_str()) {
+        result.error = strutil.copy_str("could not write baseline");
+        return result;
+    }
+    let mut debt_path: String = strutil.join_slash(cfg.root.as_str(), cfg.debt_log.as_str());
+    append_debt_log(debt_path.as_str(), "update", &delta, reason);
+    result.status = strutil.copy_str("written");
+    result.exit_code = 0;
+    result.message = strutil.copy_str("wrote baseline; logged in debt log");
+    result
+}

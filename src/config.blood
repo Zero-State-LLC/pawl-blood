@@ -49,6 +49,10 @@ pub struct Config {
     contracts: Vec<String>,
     tests: Vec<String>,
     source: String,
+    approval_label: String,
+    approvers: Vec<String>,
+    refuse_pr_author: bool,
+    fail_on_suspicious: bool,
 }
 
 pub fn default_protected() -> Vec<String> {
@@ -57,10 +61,21 @@ pub fn default_protected() -> Vec<String> {
     v.push(strutil.copy_str("pawl.baseline.json"));
     v.push(strutil.copy_str("pawl.contracts.json"));
     v.push(strutil.copy_str(".github/workflows/**"));
+    v.push(strutil.copy_str(".github/workflows/pawl.yml"));
     v.push(strutil.copy_str(".github/CODEOWNERS"));
     v.push(strutil.copy_str("CODEOWNERS"));
+    v.push(strutil.copy_str("src/pawl/**"));
     v.push(strutil.copy_str("**/conftest.py"));
     v.push(strutil.copy_str("pytest.ini"));
+    v.push(strutil.copy_str("**/pytest.ini"));
+    v.push(strutil.copy_str("pyproject.toml"));
+    v.push(strutil.copy_str("**/pyproject.toml"));
+    v.push(strutil.copy_str("package.json"));
+    v.push(strutil.copy_str("**/package.json"));
+    v.push(strutil.copy_str("vitest.config.*"));
+    v.push(strutil.copy_str("**/vitest.config.*"));
+    v.push(strutil.copy_str("jest.config.*"));
+    v.push(strutil.copy_str("**/jest.config.*"));
     v.push(strutil.copy_str("tox.ini"));
     v.push(strutil.copy_str("**/sitecustomize.py"));
     v.push(strutil.copy_str("**/usercustomize.py"));
@@ -199,6 +214,10 @@ pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
         contracts: default_contracts(),
         tests: default_tests(),
         source: strutil.copy_str(source),
+        approval_label: strutil.copy_str("pawl-approved"),
+        approvers: Vec.new(),
+        refuse_pr_author: false,
+        fail_on_suspicious: false,
     };
     let td: toml_lite.TomlDoc = toml_lite.parse(text);
     if !td.ok {
@@ -349,6 +368,17 @@ pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
 
     let g: i32 = json.object_get(&doc, doc.root, "guard");
     if g >= 0 {
+        let mut ga: Vec<String> = Vec.new();
+        ga.push(strutil.copy_str("protected"));
+        ga.push(strutil.copy_str("extra_protected"));
+        ga.push(strutil.copy_str("contracts"));
+        ga.push(strutil.copy_str("extra_contracts"));
+        ga.push(strutil.copy_str("tests"));
+        ga.push(strutil.copy_str("approval_label"));
+        ga.push(strutil.copy_str("approvers"));
+        ga.push(strutil.copy_str("refuse_pr_author"));
+        ga.push(strutil.copy_str("fail_on_suspicious"));
+        keys_ok(&doc, g, &ga, "guard", &mut c);
         let prot: i32 = json.object_get(&doc, g, "protected");
         if prot >= 0 { c.protected = str_list_from(&doc, prot); }
         let extra: i32 = json.object_get(&doc, g, "extra_protected");
@@ -362,12 +392,117 @@ pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
         }
         let ct: i32 = json.object_get(&doc, g, "contracts");
         if ct >= 0 { c.contracts = str_list_from(&doc, ct); }
+        let extra_ct: i32 = json.object_get(&doc, g, "extra_contracts");
+        if extra_ct >= 0 {
+            let xs2: Vec<String> = str_list_from(&doc, extra_ct);
+            let mut j: usize = 0;
+            while j < xs2.len() {
+                c.contracts.push(strutil.copy_string(&xs2[j]));
+                j = j + 1;
+            }
+        }
         let ts: i32 = json.object_get(&doc, g, "tests");
         if ts >= 0 { c.tests = str_list_from(&doc, ts); }
+        c.approval_label = str_field(&doc, g, "approval_label", "pawl-approved");
+        let ap: i32 = json.object_get(&doc, g, "approvers");
+        if ap >= 0 {
+            if json.kind_of(&doc, ap) != 4 || !json.is_string_list(&doc, ap) {
+                fail_cfg(&mut c, "guard.approvers must be a list of GitHub logins");
+            } else {
+                c.approvers = str_list_from(&doc, ap);
+            }
+        }
+        let rpa: i32 = json.object_get(&doc, g, "refuse_pr_author");
+        if rpa >= 0 {
+            if json.kind_of(&doc, rpa) != 1 {
+                fail_cfg(&mut c, "guard.refuse_pr_author must be true or false");
+            } else {
+                c.refuse_pr_author = json.flag_of(&doc, rpa) != 0;
+            }
+        }
+        c.fail_on_suspicious = bool_field(&doc, g, "fail_on_suspicious", false);
     }
 
     if c.suites.len() + c.metrics.len() == 0 {
         fail_cfg(&mut c, "define at least one [[suite]] or [[metric]]");
     }
     c
+}
+
+fn clone_strings(v: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < v.len() {
+        out.push(strutil.copy_string(&v[i]));
+        i = i + 1;
+    }
+    out
+}
+
+pub fn clone_suite(s: &SuiteCfg) -> SuiteCfg {
+    SuiteCfg {
+        name: strutil.copy_string(&s.name),
+        adapter: strutil.copy_string(&s.adapter),
+        command: clone_strings(&s.command),
+        identity: strutil.copy_string(&s.identity),
+        isolate_max: s.isolate_max,
+        timeout: s.timeout,
+        ci_only: s.ci_only,
+        check_orders: s.check_orders,
+        cwd: strutil.copy_string(&s.cwd),
+    }
+}
+
+pub fn clone_config(c: &Config) -> Config {
+    let mut suites: Vec<SuiteCfg> = Vec.new();
+    let mut i: usize = 0;
+    while i < c.suites.len() {
+        suites.push(clone_suite(&c.suites[i]));
+        i = i + 1;
+    }
+    let mut metrics: Vec<MetricCfg> = Vec.new();
+    i = 0;
+    while i < c.metrics.len() {
+        metrics.push(MetricCfg {
+            name: strutil.copy_string(&c.metrics[i].name),
+            command: clone_strings(&c.metrics[i].command),
+            direction: strutil.copy_string(&c.metrics[i].direction),
+            extract: strutil.copy_string(&c.metrics[i].extract),
+            timeout: c.metrics[i].timeout,
+            ci_only: c.metrics[i].ci_only,
+            cwd: strutil.copy_string(&c.metrics[i].cwd),
+            tolerance: c.metrics[i].tolerance,
+        });
+        i = i + 1;
+    }
+    let mut imports: Vec<ImportCheck> = Vec.new();
+    i = 0;
+    while i < c.preflight_imports.len() {
+        imports.push(ImportCheck {
+            module: strutil.copy_string(&c.preflight_imports[i].module),
+            expect_under: strutil.copy_string(&c.preflight_imports[i].expect_under),
+        });
+        i = i + 1;
+    }
+    Config {
+        ok: c.ok,
+        err: strutil.copy_string(&c.err),
+        root: strutil.copy_string(&c.root),
+        baseline: strutil.copy_string(&c.baseline),
+        debt_log: strutil.copy_string(&c.debt_log),
+        lock_in_ci: c.lock_in_ci,
+        quarantine_max_days: c.quarantine_max_days,
+        suites: suites,
+        metrics: metrics,
+        preflight_python: strutil.copy_string(&c.preflight_python),
+        preflight_imports: imports,
+        protected: clone_strings(&c.protected),
+        contracts: clone_strings(&c.contracts),
+        tests: clone_strings(&c.tests),
+        source: strutil.copy_string(&c.source),
+        approval_label: strutil.copy_string(&c.approval_label),
+        approvers: clone_strings(&c.approvers),
+        refuse_pr_author: c.refuse_pr_author,
+        fail_on_suspicious: c.fail_on_suspicious,
+    }
 }

@@ -5,6 +5,9 @@ mod contracts;
 mod baseline;
 mod config;
 mod tables;
+mod skipscan;
+mod workflow_lint;
+mod replay;
 mod effects;
 mod sys;
 
@@ -13,6 +16,8 @@ pub struct Finding {
     severity: String,
     path: String,
     message: String,
+    fix: String,
+    ids: Vec<String>,
 }
 
 pub struct GuardReport {
@@ -23,6 +28,7 @@ pub struct GuardReport {
     findings: Vec<Finding>,
     notes: Vec<String>,
     config_source: String,
+    approved: bool,
 }
 
 fn add_finding(r: &mut GuardReport, rule: &str, severity: &str, path: &str, message: &str) {
@@ -31,6 +37,19 @@ fn add_finding(r: &mut GuardReport, rule: &str, severity: &str, path: &str, mess
         severity: strutil.copy_str(severity),
         path: strutil.copy_str(path),
         message: strutil.copy_str(message),
+        fix: tables.fix_for(rule),
+        ids: Vec.new(),
+    });
+}
+
+fn add_finding_ids(r: &mut GuardReport, rule: &str, severity: &str, path: &str, message: &str, ids: Vec<String>) {
+    r.findings.push(Finding {
+        rule: strutil.copy_str(rule),
+        severity: strutil.copy_str(severity),
+        path: strutil.copy_str(path),
+        message: strutil.copy_str(message),
+        fix: tables.fix_for(rule),
+        ids: ids,
     });
 }
 
@@ -82,23 +101,6 @@ fn meaningful(lines: &Vec<String>) -> Vec<String> {
     out
 }
 
-fn scan_added(added: &Vec<String>, needles: &Vec<String>, labels: &Vec<String>, hits: &mut Vec<String>) {
-    let mut text: String = String.new();
-    let mut i: usize = 0;
-    while i < added.len() {
-        if i > 0 { text.push(10 as char); }
-        text.push_str(added[i].as_str());
-        i = i + 1;
-    }
-    i = 0;
-    while i < needles.len() {
-        if strutil.contains(text.as_str(), needles[i].as_str()) {
-            hits.push(strutil.copy_string(&labels[i]));
-        }
-        i = i + 1;
-    }
-}
-
 fn find_hash(names: &Vec<String>, hashes: &Vec<String>, name: &str) -> String {
     let mut i: usize = 0;
     while i < names.len() {
@@ -108,6 +110,41 @@ fn find_hash(names: &Vec<String>, hashes: &Vec<String>, name: &str) -> String {
         i = i + 1;
     }
     String.new()
+}
+
+fn reason_line(line: &str) -> bool {
+    if !strutil.starts_with(line, "- Reason:") {
+        return false;
+    }
+    let rest: String = strutil.substr(line, 9, line.as_bytes().len());
+    let b = rest.as_bytes();
+    if b.len() == 0 {
+        return false;
+    }
+    if !(b[0] == 32 || b[0] == 9) {
+        return false;
+    }
+    let t: String = strutil.trim(rest.as_str());
+    t.len() > 0
+}
+
+fn loosened_entry(line: &str) -> bool {
+    if strutil.starts_with(line, "- LOOSENED") {
+        return true;
+    }
+    strutil.starts_with(line, "## ") && strutil.contains(line, "(LOOSENED)")
+}
+
+pub fn added_debt_has_loosen_reason(added: &Vec<String>) -> bool {
+    let mut has_reason: bool = false;
+    let mut has_entry: bool = false;
+    let mut i: usize = 0;
+    while i < added.len() {
+        if reason_line(added[i].as_str()) { has_reason = true; }
+        if loosened_entry(added[i].as_str()) { has_entry = true; }
+        i = i + 1;
+    }
+    has_reason && has_entry
 }
 
 fn baseline_loosened(base_text: &str, head_text: &str, loosened: &mut Vec<String>, tightened: &mut Vec<String>) {
@@ -161,7 +198,65 @@ fn baseline_loosened(base_text: &str, head_text: &str, loosened: &mut Vec<String
     }
 }
 
-pub fn run_guard(cfg: &config.Config, base_ref: &str) -> GuardReport / {effects.Fs, effects.Git} {
+fn verb_of(status: &str) -> String {
+    if str_eq(status, "A") { return strutil.copy_str("added"); }
+    if str_eq(status, "D") { return strutil.copy_str("deleted"); }
+    strutil.copy_str("modified")
+}
+
+pub fn loosening_lacks_reason(cfg: &config.Config, base_ref: &str) -> bool / {effects.Fs, effects.Git} {
+    let mut top: String = String.new();
+    if !gitutil.toplevel(cfg.root.as_str(), &mut top) {
+        return false;
+    }
+    let mut pre: String = String.new();
+    gitutil.prefix(cfg.root.as_str(), &mut pre);
+    let mut mb: String = String.new();
+    if !gitutil.merge_base(cfg.root.as_str(), base_ref, &mut mb) {
+        return false;
+    }
+    let mut bl_rel: String = strutil.copy_string(&pre);
+    bl_rel.push_str(cfg.baseline.as_str());
+    let mut base_bl: String = String.new();
+    let has_base: bool = gitutil.show(top.as_str(), mb.as_str(), bl_rel.as_str(), &mut base_bl);
+    let mut head_path: String = strutil.join_slash(cfg.root.as_str(), cfg.baseline.as_str());
+    let mut head_bl: String = String.new();
+    let has_head: bool = perform effects.Fs.exists(head_path.as_str());
+    if has_head {
+        perform effects.Fs.read(head_path.as_str(), &mut head_bl);
+    }
+    let mut loosened: Vec<String> = Vec.new();
+    let mut tightened: Vec<String> = Vec.new();
+    let bt: String = if has_base { strutil.copy_string(&base_bl) } else { String.new() };
+    let ht: String = if has_head { strutil.copy_string(&head_bl) } else { String.new() };
+    baseline_loosened(bt.as_str(), ht.as_str(), &mut loosened, &mut tightened);
+    if loosened.len() == 0 {
+        return false;
+    }
+    let mut debt_rel: String = strutil.copy_string(&pre);
+    debt_rel.push_str(cfg.debt_log.as_str());
+    let mut base_debt: String = String.new();
+    gitutil.show(top.as_str(), mb.as_str(), debt_rel.as_str(), &mut base_debt);
+    let mut debt_path: String = strutil.join_slash(cfg.root.as_str(), cfg.debt_log.as_str());
+    let mut head_debt: String = String.new();
+    if perform effects.Fs.exists(debt_path.as_str()) {
+        perform effects.Fs.read(debt_path.as_str(), &mut head_debt);
+    }
+    let base_lines: Vec<String> = strutil.split_lines(base_debt.as_str());
+    let head_lines: Vec<String> = strutil.split_lines(head_debt.as_str());
+    let mut added: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < head_lines.len() {
+        if !strutil.vec_contains(&base_lines, head_lines[i].as_str()) {
+            added.push(strutil.copy_string(&head_lines[i]));
+        }
+        i = i + 1;
+    }
+    !added_debt_has_loosen_reason(&added)
+}
+
+pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_replay: bool, ci: bool, today_days: i64) -> GuardReport / {effects.Fs, effects.Proc, effects.Git, effects.Clock} {
+    let mut approved: bool = approved_in;
     let mut report: GuardReport = GuardReport {
         status: strutil.copy_str("pass"),
         error: String.new(),
@@ -170,6 +265,7 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str) -> GuardReport / {effects.
         findings: Vec.new(),
         notes: Vec.new(),
         config_source: strutil.copy_string(&cfg.source),
+        approved: approved,
     };
     let mut top: String = String.new();
     if !gitutil.toplevel(cfg.root.as_str(), &mut top) {
@@ -205,6 +301,8 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str) -> GuardReport / {effects.
         return report;
     }
 
+    let mut debt_added: Vec<String> = Vec.new();
+    let mut test_changes: Vec<String> = Vec.new();
     let mut i: usize = 0;
     while i < paths.len() {
         let path: String = strutil.copy_string(&paths[i]);
@@ -231,7 +329,6 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str) -> GuardReport / {effects.
             split_diff(diff.as_str(), &mut removed, &mut added);
         }
 
-        // contracts: pattern files and marked docstrings
         let in_contract: bool = matches_path(path.as_str(), rel.as_str(), &cfg.contracts);
         if in_contract {
             add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), "normative contract changed");
@@ -297,6 +394,7 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str) -> GuardReport / {effects.
             continue;
         }
         if str_eq(rel.as_str(), cfg.debt_log.as_str()) {
+            debt_added = added;
             let gone: Vec<String> = meaningful(&removed);
             if gone.len() > 0 {
                 add_finding(&mut report, "DEBT_LOG_REWRITTEN", "block", path.as_str(), "the debt log is append-only");
@@ -307,23 +405,35 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str) -> GuardReport / {effects.
             continue;
         }
         if matches_path(path.as_str(), rel.as_str(), &cfg.protected) {
-            add_finding(&mut report, "PROTECTED_CHANGED", "block", path.as_str(), "protected gate file changed");
+            let mut msg: String = strutil.copy_str("protected gate file ");
+            msg.push_str(verb_of(status.as_str()).as_str());
+            add_finding(&mut report, "PROTECTED_CHANGED", "block", path.as_str(), msg.as_str());
+        }
+        let mut wf: Vec<String> = Vec.new();
+        workflow_lint.workflow_bypass_messages(path.as_str(), status.as_str(), base_text.as_str(), head_text.as_str(), has_base, head_exists, &mut wf);
+        let mut w: usize = 0;
+        while w < wf.len() {
+            add_finding(&mut report, "WORKFLOW_BYPASS", "block", path.as_str(), wf[w].as_str());
+            w = w + 1;
         }
         let is_test: bool = matches_path(path.as_str(), rel.as_str(), &cfg.tests);
         if is_test {
             if str_eq(status.as_str(), "D") {
                 add_finding(&mut report, "TEST_DELETED", "block", path.as_str(), "test file deleted");
+                test_changes.push(strutil.copy_string(&path));
                 i = i + 1;
                 continue;
             }
             let gone: Vec<String> = meaningful(&removed);
             if gone.len() > 0 {
-                add_finding(&mut report, "TEST_MODIFIED", "block", path.as_str(), "existing test line(s) changed or removed");
+                let mut msg: String = strutil.i64_to_string(gone.len() as i64);
+                msg.push_str(" existing test line(s) changed or removed; existing tests are read-only for agents");
+                add_finding(&mut report, "TEST_MODIFIED", "block", path.as_str(), msg.as_str());
+                test_changes.push(strutil.copy_string(&path));
             }
-            let needles: Vec<String> = tables.skip_needles();
-            let labels: Vec<String> = tables.skip_labels();
+            let text: String = skipscan.join_added(&added);
             let mut hits: Vec<String> = Vec.new();
-            scan_added(&added, &needles, &labels, &mut hits);
+            skipscan.scan_added(text.as_str(), &mut hits);
             let mut k: usize = 0;
             while k < hits.len() {
                 let mut msg: String = strutil.copy_str("added ");
@@ -335,7 +445,48 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str) -> GuardReport / {effects.
         i = i + 1;
     }
 
+    if do_replay && test_changes.len() > 0 {
+        let mut rf: Vec<replay.ReplayFinding> = Vec.new();
+        let mut rerr: String = String.new();
+        if !replay.replay_base_tests(cfg, mb.as_str(), &test_changes, ci, today_days, &mut rf, &mut rerr) {
+            report.status = strutil.copy_str("error");
+            report.error = rerr;
+            report.exit_code = 2;
+            return report;
+        }
+        let mut ri: usize = 0;
+        while ri < rf.len() {
+            add_finding_ids(&mut report, rf[ri].rule.as_str(), rf[ri].severity.as_str(), rf[ri].path.as_str(), rf[ri].message.as_str(), rf[ri].ids);
+            ri = ri + 1;
+        }
+    }
+
+    let mut has_loosen: bool = false;
     let mut fi: usize = 0;
+    while fi < report.findings.len() {
+        if str_eq(report.findings[fi].rule.as_str(), "BASELINE_LOOSENED") {
+            has_loosen = true;
+        }
+        fi = fi + 1;
+    }
+    if approved && has_loosen && !added_debt_has_loosen_reason(&debt_added) {
+        approved = false;
+        report.approved = false;
+        add_finding(&mut report, "APPROVAL_REJECTED", "block", cfg.debt_log.as_str(), "approval has no recorded reason for this loosening");
+        report.notes.push(strutil.copy_str("approval rejected: a loosening needs a Reason on a LOOSENED debt-log entry. Run 'pawl update --loosen --reason \"why\"'."));
+    }
+    if approved {
+        fi = 0;
+        while fi < report.findings.len() {
+            if str_eq(report.findings[fi].severity.as_str(), "block") {
+                report.findings[fi].severity = strutil.copy_str("approved");
+            }
+            fi = fi + 1;
+        }
+        report.approved = true;
+    }
+
+    fi = 0;
     while fi < report.findings.len() {
         if str_eq(report.findings[fi].severity.as_str(), "block") {
             report.status = strutil.copy_str("fail");

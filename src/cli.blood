@@ -8,6 +8,8 @@ mod gitutil;
 mod preflight;
 mod report;
 mod effects;
+mod trust;
+mod update;
 
 fn arg_has(flag: &str) -> bool {
     let n: i32 = args_count();
@@ -58,9 +60,10 @@ fn read_file_fs(path: &str, out: &mut String) -> i32 / {effects.Fs} {
 pub fn run() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
     let cmd: String = command_name();
     if cmd.len() == 0 || str_eq(cmd.as_str(), "--help") || str_eq(cmd.as_str(), "help") {
-        println_str("pawl-blood 0.1.0 — Blood port of Pawl 0.5.0");
-        println_str("usage: pawl-blood check [--json] [--root PATH] [--ci] [--skip-preflight]");
-        println_str("       pawl-blood guard --base REF [--json] [--root PATH]");
+        println_str("pawl-blood 0.2.0 — Blood port of Pawl 0.6.0");
+        println_str("usage: pawl-blood check [--json] [--root PATH] [--ci] [--approved] [--bootstrap] [--skip-preflight]");
+        println_str("       pawl-blood guard --base REF [--replay] [--json] [--root PATH] [--ci] [--approved] [--bootstrap]");
+        println_str("       pawl-blood update [--loosen --reason TEXT] [--json] [--root PATH] [--ci] [--skip-preflight]");
         return 2;
     }
     if str_eq(cmd.as_str(), "check") {
@@ -68,6 +71,9 @@ pub fn run() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, eff
     }
     if str_eq(cmd.as_str(), "guard") {
         return cmd_guard();
+    }
+    if str_eq(cmd.as_str(), "update") {
+        return cmd_update();
     }
     println_str("unknown command");
     2
@@ -77,6 +83,12 @@ fn cmd_check() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, e
     let json_out: bool = arg_has("--json");
     let ci: bool = arg_has("--ci");
     let skip_pf: bool = arg_has("--skip-preflight");
+    let approved: bool = arg_has("--approved");
+    let bootstrap: bool = arg_has("--bootstrap");
+    let bypass: String = trust.refuse_ci_bypass(approved, bootstrap, ci);
+    if bypass.len() > 0 {
+        return fail_check(json_out, bypass.as_str());
+    }
     let root: String = load_root();
     let mut cfg_path: String = strutil.join_slash(root.as_str(), "pawl.toml");
     if !perform effects.Fs.exists(cfg_path.as_str()) {
@@ -122,49 +134,146 @@ fn cmd_check() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, e
     r.exit_code
 }
 
-fn cmd_guard() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
-    if arg_has("--replay") {
-        println_str("error: guard --replay is not in pawl-blood v0.1");
-        return 2;
+fn load_guard_config(root: &str, base: &str, source: &mut String, cfg_text: &mut String) -> bool / {effects.Fs, effects.Git} {
+    let mut top: String = String.new();
+    if !gitutil.toplevel(root, &mut top) {
+        return false;
     }
+    let mut mb: String = String.new();
+    if !gitutil.merge_base(root, base, &mut mb) {
+        return false;
+    }
+    let mut pre: String = String.new();
+    gitutil.prefix(root, &mut pre);
+    let mut cfg_rel: String = strutil.copy_string(&pre);
+    cfg_rel.push_str("pawl.toml");
+    *source = strutil.copy_str(base);
+    source.push(58 as char);
+    source.push_str(cfg_rel.as_str());
+    if gitutil.show(top.as_str(), mb.as_str(), cfg_rel.as_str(), cfg_text) {
+        return true;
+    }
+    let mut cfg_path: String = strutil.join_slash(root, "pawl.toml");
+    if read_file_fs(cfg_path.as_str(), cfg_text) != 0 {
+        return false;
+    }
+    *source = strutil.copy_str("pawl.toml");
+    true
+}
+
+fn cmd_guard() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
     let json_out: bool = arg_has("--json");
+    let ci_flag: bool = arg_has("--ci");
+    let approved_flag: bool = arg_has("--approved");
+    let bootstrap: bool = arg_has("--bootstrap");
+    let replay: bool = arg_has("--replay");
+    let bypass: String = trust.refuse_ci_bypass(approved_flag, bootstrap, ci_flag);
+    if bypass.len() > 0 {
+        return fail_guard(json_out, bypass.as_str(), arg_opt("--base").as_str());
+    }
     let base: String = arg_opt("--base");
     if base.len() == 0 {
         println_str("error: guard requires --base REF");
         return 2;
     }
     let root: String = load_root();
-    // Prefer the base-ref config, matching Pawl's trust model for local --base.
-    let mut top: String = String.new();
-    if !gitutil.toplevel(root.as_str(), &mut top) {
-        return fail_guard(json_out, "not a git repository", base.as_str());
-    }
-    let mut mb: String = String.new();
-    if !gitutil.merge_base(root.as_str(), base.as_str(), &mut mb) {
-        return fail_guard(json_out, "could not resolve base ref", base.as_str());
-    }
-    let mut pre: String = String.new();
-    gitutil.prefix(root.as_str(), &mut pre);
-    let mut cfg_rel: String = strutil.copy_string(&pre);
-    cfg_rel.push_str("pawl.toml");
+    let mut source: String = String.new();
     let mut cfg_text: String = String.new();
-    let mut source: String = strutil.copy_str(base.as_str());
-    source.push_str(":");
-    source.push_str(cfg_rel.as_str());
-    if !gitutil.show(top.as_str(), mb.as_str(), cfg_rel.as_str(), &mut cfg_text) {
-        // fall back to working tree
-        let mut cfg_path: String = strutil.join_slash(root.as_str(), "pawl.toml");
-        if read_file_fs(cfg_path.as_str(), &mut cfg_text) != 0 {
-            return fail_guard(json_out, "no pawl.toml", base.as_str());
-        }
-        source = strutil.copy_str("pawl.toml");
+    if !load_guard_config(root.as_str(), base.as_str(), &mut source, &mut cfg_text) {
+        return fail_guard(json_out, "no pawl.toml", base.as_str());
     }
     let cfg: config.Config = config.parse_config(cfg_text.as_str(), root.as_str(), source.as_str());
     if !cfg.ok {
         return fail_guard(json_out, cfg.err.as_str(), base.as_str());
     }
-    let r: guard.GuardReport = guard.run_guard(&cfg, base.as_str());
+    let mut approved: bool = approved_flag;
+    let mut notes_pre: Vec<String> = Vec.new();
+    if !approved {
+        let lab: trust.LabelApproval = trust.label_approval(&cfg, root.as_str());
+        if lab.ok {
+            approved = true;
+            let mut note: String = strutil.copy_str("approved by label '");
+            note.push_str(cfg.approval_label.as_str());
+            note.push_str("' applied by ");
+            note.push_str(lab.actor.as_str());
+            notes_pre.push(note);
+        } else if lab.note.len() > 0 {
+            notes_pre.push(strutil.copy_string(&lab.note));
+        }
+    }
+    if approved && guard.loosening_lacks_reason(&cfg, base.as_str()) {
+        approved = false;
+        notes_pre.push(strutil.copy_str("approval rejected: this change loosens the ratchet and the debt log has no LOOSENED entry with a Reason. Run 'pawl update --loosen --reason \"why\"', then have a listed approver apply the pawl-approved label to this commit."));
+    }
+    let today: i64 = perform effects.Clock.today_days();
+    let ci: bool = ci_flag || trust.in_ci();
+    let mut r: guard.GuardReport = guard.run_guard(&cfg, base.as_str(), approved, replay, ci, today);
+    let mut n: usize = 0;
+    while n < notes_pre.len() {
+        r.notes.push(strutil.copy_string(&notes_pre[n]));
+        n = n + 1;
+    }
     emit_guard(&r, json_out);
+    r.exit_code
+}
+
+fn cmd_update() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
+    let json_out: bool = arg_has("--json");
+    let loosen: bool = arg_has("--loosen");
+    let reason: String = arg_opt("--reason");
+    let allow_od: bool = arg_has("--allow-order-dependent");
+    let ci: bool = arg_has("--ci");
+    let skip_pf: bool = arg_has("--skip-preflight");
+    let root: String = load_root();
+    let mut cfg_path: String = strutil.join_slash(root.as_str(), "pawl.toml");
+    if !perform effects.Fs.exists(cfg_path.as_str()) {
+        return fail_update(json_out, "no pawl.toml; run 'pawl init'");
+    }
+    let mut cfg_text: String = String.new();
+    if read_file_fs(cfg_path.as_str(), &mut cfg_text) != 0 {
+        return fail_update(json_out, "could not read pawl.toml");
+    }
+    let cfg: config.Config = config.parse_config(cfg_text.as_str(), root.as_str(), "pawl.toml");
+    if !cfg.ok {
+        return fail_update(json_out, cfg.err.as_str());
+    }
+    if !skip_pf {
+        let pf: String = preflight.run_preflight(&cfg);
+        if pf.len() > 0 {
+            if json_out {
+                print_str(report.update_json("error", 3, "preflight failed", pf.as_str()).as_str());
+            } else {
+                print_str("error: ");
+                println_str(pf.as_str());
+            }
+            return 3;
+        }
+    }
+    let today: i64 = perform effects.Clock.today_days();
+    let r: update.UpdateResult = update.run_update(&cfg, loosen, reason.as_str(), allow_od, ci, today);
+    if json_out {
+        print_str(report.update_json(r.status.as_str(), r.exit_code, r.error.as_str(), r.message.as_str()).as_str());
+    } else {
+        let mut i: usize = 0;
+        while i < r.delta.loosened.len() {
+            print_str("  LOOSEN   ");
+            println_str(r.delta.loosened[i].as_str());
+            i = i + 1;
+        }
+        i = 0;
+        while i < r.delta.tightened.len() {
+            print_str("  tighten  ");
+            println_str(r.delta.tightened[i].as_str());
+            i = i + 1;
+        }
+        if r.error.len() > 0 {
+            print_str("error: ");
+            println_str(r.error.as_str());
+        }
+        if r.message.len() > 0 {
+            println_str(r.message.as_str());
+        }
+    }
     r.exit_code
 }
 
@@ -204,8 +313,19 @@ fn fail_guard(json_out: bool, msg: &str, base: &str) -> i32 / {effects.Clock} {
         findings: Vec.new(),
         notes: Vec.new(),
         config_source: String.new(),
+        approved: false,
     };
     emit_guard(&r, json_out);
+    2
+}
+
+fn fail_update(json_out: bool, msg: &str) -> i32 / {effects.Clock} {
+    if json_out {
+        print_str(report.update_json("error", 2, msg, "").as_str());
+    } else {
+        print_str("error: ");
+        println_str(msg);
+    }
     2
 }
 

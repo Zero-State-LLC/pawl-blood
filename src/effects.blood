@@ -9,6 +9,7 @@ pub effect Fs {
     op remove_tree(path: &str) -> bool;
     op list_dir(path: &str, out: &mut Vec<String>) -> bool;
     op realpath(path: &str, out: &mut String) -> bool;
+    op mkdir_p(path: &str) -> bool;
 }
 
 pub effect Proc {

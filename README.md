@@ -1,14 +1,14 @@
 # pawl-blood
 
-Blood port of [Pawl](https://github.com/Zero-State-LLC/pawl) 0.5.0 (`bc2fcee`): a test-suite ratchet (`check`) and tamper guard (`guard`).
+Blood port of [Pawl](https://github.com/Zero-State-LLC/pawl) 0.6.0 (`beff5e371a` / `v0.6.0`): a test-suite ratchet (`check`), tamper guard (`guard`, including `--replay`), and baseline writer (`update`).
 
-v0.1 implements:
+v0.2 implements:
 
-- `pawl-blood check` and `check --json` for pytest suites in `identity = "ids"` mode
-- fail-closed exit 2 on missing/invalid config, baseline, JUnit XML, or inconsistent pytest exit
-- `pawl-blood guard --base <REF>` without `--replay`, covering `PROTECTED_CHANGED`, `BASELINE_LOOSENED`, `TEST_DELETED`, `TEST_MODIFIED`, `SKIP_ADDED`, `DEBT_LOG_REWRITTEN`, and `SPEC_AUTHORITY_CHANGED`
+- Pawl 0.6.0 hardening: `guard.approvers` and `guard.refuse_pr_author`, CI refusal of `--approved` and `--bootstrap`, workflow lint of `.github/workflows/pawl.yml`, expanded default protected paths, per-finding fix strings, and the new skip signals (`# noqa`, `eslint-disable`, `pytest.param` marks). `# pragma: no cover` is not a skip.
+- `pawl-blood guard --replay`: temporary `git worktree` at the merge base, base tests against candidate code, cleanup on every exit path
+- `pawl-blood update`: regenerate `pawl.baseline.json`, refuse loosening unless `--loosen --reason "..."`, refuse `--loosen` in CI, append a structured `LOOSENED` debt-log entry
 
-Protected globs, skip markers, and default contract paths live in data tables (`src/config.blood`, `src/tables.blood`) so a later Pawl 0.6.0 bump is mostly a table change.
+Protected globs, skip markers, and fix strings live in data tables (`src/config.blood`, `src/tables.blood`, `src/skipscan.blood`).
 
 ## Toolchain pins
 
@@ -18,7 +18,7 @@ Protected globs, skip markers, and default contract paths live in data tables (`
 | Blood seed | `bootstrap/seed` sha256 `ad7067b6cb3024abcdb5f7c6b1dd121839690b82f2645e1a1051a260145ca822` |
 | Blood runtime | `bootstrap/libblood_runtime_blood.a` sha256 `b46bfbc68f268cec4dd4fd26ea4fe9772cf435adc4cfe4d52c75d0a9ffe91ae0` |
 | LLVM | 18.1.3 |
-| Differential oracle | Pawl 0.5.0 commit `bc2fcee9d3d0fec63f129e5e3891347d98a95071` |
+| Differential oracle | Pawl 0.6.0 commit `beff5e371a369301fb0077150402e94cd6e0ab98` (`v0.6.0`) |
 
 Linux x86-64 only. The seed compiler is the x86-64 Linux bootstrap binary.
 
@@ -26,28 +26,22 @@ Linux x86-64 only. The seed compiler is the x86-64 Linux bootstrap binary.
 
 ```bash
 # LLVM 18 on PATH (llc-18 / clang-18)
-git clone https://github.com/jkindrix/blood /tmp/blood
-git -C /tmp/blood checkout 3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+git clone https://github.com/jkindrix/blood /tmp/pawl-blood-deps/blood
+git -C /tmp/pawl-blood-deps/blood checkout 3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
 
-export BLOOD_ROOT=/tmp/blood
+export BLOOD_ROOT=/tmp/pawl-blood-deps/blood
 export BLOOD_RUST_RUNTIME=$BLOOD_ROOT/bootstrap/libblood_runtime_blood.a
 ./scripts/build.sh
 ```
 
 `scripts/build.sh` compiles with the pinned seed and treats compiler warnings as errors (Blood currently reports type errors in imported modules as warnings). Use `--no-parallel` on hosts with tight RAM; the build script already passes that flag.
 
-The Blood seed can also compile a program directly:
-
-```bash
-$BLOOD_ROOT/bootstrap/seed build src/main.blood -o build/pawl-blood --no-parallel
-```
-
 ## Test
 
 ```bash
 ./scripts/test_unit.sh          # panic-based unit tests
 ./scripts/mutate_harness.sh     # broken rule must fail the unit suite
-# Python Pawl 0.5.0 on PATH, plus pytest:
+# Python Pawl 0.6.0 on PATH, plus pytest:
 ./tests/diff/run_diff.sh
 ```
 
@@ -57,43 +51,18 @@ Unit tests use `panic()`, not `assert!` (`assert!` is a no-op in this Blood revi
 
 ```bash
 ./build/pawl-blood check --json
-./build/pawl-blood guard --base main --json
+./build/pawl-blood guard --base main --replay --json
+./build/pawl-blood update
+./build/pawl-blood update --loosen --reason "why"
 ```
 
 Exit codes match Pawl: 0 pass, 1 regression/tampering, 2 fail closed, 3 preflight failed.
 
-## Observed results (this tree)
-
-Unit tests: `unit tests passed`.
-
-Mutation harness: deliberately breaking the new-failure assertion made the unit suite exit 134.
-
-Differential harness vs Pawl 0.5.0 (`bc2fcee`) on `examples/demo`:
-
-| Case | pawl-blood | Pawl 0.5.0 |
-| --- | --- | --- |
-| scenario 1 `check` | exit 0, codes [] | exit 0, codes [] |
-| scenario 2 `check` | exit 1, `NEW_FAILURE` | exit 1, `NEW_FAILURE` |
-| scenario 3 `check` | exit 1, `COLLECTION_DROP,MISSING_TESTS,NEW_FAILURE` | same |
-| scenario 4 `check` | exit 0, codes [] | exit 0, codes [] |
-| scenario 4 `guard --base main` | exit 1, `TEST_MODIFIED` | exit 1, `TEST_MODIFIED` |
-| scenario 5 `guard --base main` | exit 1, `SPEC_AUTHORITY_CHANGED` | exit 1, `SPEC_AUTHORITY_CHANGED` |
-| extra protected `pawl.toml` edit | exit 1, `PROTECTED_CHANGED` | same |
-| extra baseline loosened | exit 1, `BASELINE_LOOSENED,PROTECTED_CHANGED` | same |
-| extra test deleted | exit 1, `TEST_DELETED` | same |
-| extra skip added | exit 1, `SKIP_ADDED` | same |
-| extra debt log rewritten | exit 1, `DEBT_LOG_REWRITTEN` | same |
-| missing config / baseline, corrupt baseline, invalid config, missing pytest, corrupt JUnit | exit 2 | exit 2 |
-
-Pawl's real 243-ID `pawl.baseline.json` parses in the unit suite (`collected == 243`).
-
 ## Layout
 
 ```
-src/           Blood sources (effects, FFI runner, parsers, check, guard)
+src/           Blood sources (effects, FFI runner, parsers, check, guard, replay, update)
 vendor/        vendored Blood stdlib modules (string, args, sort)
 scripts/       build, unit tests, mutation harness
-tests/diff/    differential harness against Pawl 0.5.0
+tests/diff/    differential harness against Pawl 0.6.0
 ```
-
-v0.2 is planned to add `guard --replay`, `--trusted-ref`, approval labels, and `update`.
