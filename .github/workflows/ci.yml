@@ -46,15 +46,16 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends llvm-18 clang-18 lld-18
           # Ubuntu installs unversioned binaries in /usr/lib/llvm-18/bin and
-          # versioned wrappers in /usr/bin (llc-18, clang-18, lld-18).
+          # versioned wrappers in /usr/bin (llc-18, clang-18, ld.lld-18).
+          # lld-18 --version exits 1 because lld is only a generic driver.
           test -x /usr/lib/llvm-18/bin/llc
           test -x /usr/lib/llvm-18/bin/clang
           test -x /usr/bin/llc-18
           test -x /usr/bin/clang-18
-          test -x /usr/bin/lld-18
+          test -x /usr/bin/ld.lld-18
           /usr/bin/llc-18 --version
           /usr/bin/clang-18 --version
-          /usr/bin/lld-18 --version
+          /usr/bin/ld.lld-18 --version
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
