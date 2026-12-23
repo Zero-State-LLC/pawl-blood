@@ -2,10 +2,10 @@
 # Differential harness: pawl-blood vs Python Pawl 0.6.0 (beff5e371a / v0.6.0).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PAWL_SRC="${PAWL_SRC:-/tmp/pawl-blood-deps/pawl}"
 PAWL_BIN="${PAWL_BIN:-pawl}"
 PB="${PAWL_BLOOD_BIN:-$ROOT/build/pawl-blood}"
 ORACLE_COMMIT="beff5e371a369301fb0077150402e94cd6e0ab98"
+ORACLE_REPO="${PAWL_ORACLE_REPO:-https://github.com/Zero-State-LLC/pawl.git}"
 fail=0
 
 need() { command -v "$1" >/dev/null || { echo "missing $1" >&2; exit 2; }; }
@@ -13,6 +13,46 @@ need python3
 need git
 need "$PAWL_BIN"
 [ -x "$PB" ] || { echo "build pawl-blood first" >&2; exit 2; }
+
+resolve_pawl_src() {
+  local candidate
+  if [ -n "${PAWL_SRC:-}" ]; then
+    if [ ! -d "$PAWL_SRC/examples/demo" ]; then
+      echo "PAWL_SRC=$PAWL_SRC is missing examples/demo" >&2
+      exit 2
+    fi
+    return
+  fi
+  for candidate in \
+    "$ROOT/.deps/pawl" \
+    "${RUNNER_TEMP:+$RUNNER_TEMP/pawl-oracle}" \
+    /tmp/pawl-blood-deps/pawl
+  do
+    if [ -n "$candidate" ] && [ -d "$candidate/examples/demo" ]; then
+      PAWL_SRC="$candidate"
+      return
+    fi
+  done
+  PAWL_SRC="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/pawl-oracle"
+  if [ ! -d "$PAWL_SRC/examples/demo" ]; then
+    rm -rf "$PAWL_SRC"
+    git clone --filter=blob:none "$ORACLE_REPO" "$PAWL_SRC"
+    git -C "$PAWL_SRC" checkout --detach "$ORACLE_COMMIT"
+  fi
+  if [ ! -d "$PAWL_SRC/examples/demo" ]; then
+    echo "failed to materialize Pawl $ORACLE_COMMIT examples/demo" >&2
+    exit 2
+  fi
+}
+
+resolve_pawl_src
+if [ -d "$PAWL_SRC/.git" ]; then
+  actual_commit="$(git -C "$PAWL_SRC" rev-parse HEAD)"
+  if [ "$actual_commit" != "$ORACLE_COMMIT" ]; then
+    echo "Pawl oracle commit mismatch: got $actual_commit want $ORACLE_COMMIT" >&2
+    exit 2
+  fi
+fi
 
 # Local approval and update --loosen must not look like CI.
 unset CI GITHUB_ACTIONS || true

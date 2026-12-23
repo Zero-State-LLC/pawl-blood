@@ -1,0 +1,122 @@
+# Build, unit, mutation, and differential gates for pawl-blood.
+# Actions are pinned by commit SHA. LLVM 18 matches scripts/build.sh.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_COMMIT: "3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2"
+  BLOOD_SEED_SHA256: "ad7067b6cb3024abcdb5f7c6b1dd121839690b82f2645e1a1051a260145ca822"
+  BLOOD_RUNTIME_SHA256: "b46bfbc68f268cec4dd4fd26ea4fe9772cf435adc4cfe4d52c75d0a9ffe91ae0"
+  BLOOD_ROOT: /tmp/pawl-blood-deps/blood
+  BLOOD_RUST_RUNTIME: /tmp/pawl-blood-deps/blood/bootstrap/libblood_runtime_blood.a
+  PAWL_ORACLE_COMMIT: "beff5e371a369301fb0077150402e94cd6e0ab98"
+  PAWL_SRC: /tmp/pawl-blood-deps/pawl
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18 clang-18 lld-18
+          test -x /usr/lib/llvm-18/bin/llc-18
+          test -x /usr/lib/llvm-18/bin/clang-18
+          /usr/lib/llvm-18/bin/llc-18 --version
+          /usr/lib/llvm-18/bin/clang-18 --version
+          lld-18 --version
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Restore pinned Blood compiler cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/pawl-blood-deps/blood
+          key: blood-${{ env.BLOOD_COMMIT }}-${{ env.BLOOD_SEED_SHA256 }}-${{ runner.arch }}
+
+      - name: Fetch and verify pinned Blood compiler
+        run: |
+          mkdir -p /tmp/pawl-blood-deps
+          need_fetch=0
+          if [ ! -x "$BLOOD_ROOT/bootstrap/seed" ] || [ ! -f "$BLOOD_ROOT/bootstrap/libblood_runtime_blood.a" ]; then
+            need_fetch=1
+          elif ! echo "$BLOOD_SEED_SHA256  $BLOOD_ROOT/bootstrap/seed" | sha256sum -c -; then
+            need_fetch=1
+          elif ! echo "$BLOOD_RUNTIME_SHA256  $BLOOD_ROOT/bootstrap/libblood_runtime_blood.a" | sha256sum -c -; then
+            need_fetch=1
+          elif ! git -C "$BLOOD_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+            need_fetch=1
+          elif [ "$(git -C "$BLOOD_ROOT" rev-parse HEAD)" != "$BLOOD_COMMIT" ]; then
+            need_fetch=1
+          fi
+          if [ "$need_fetch" -eq 1 ]; then
+            rm -rf "$BLOOD_ROOT"
+            git clone --filter=blob:none --no-checkout https://github.com/jkindrix/blood.git "$BLOOD_ROOT"
+            git -C "$BLOOD_ROOT" fetch --depth 1 origin "$BLOOD_COMMIT"
+            git -C "$BLOOD_ROOT" checkout --detach "$BLOOD_COMMIT"
+          fi
+          test "$(git -C "$BLOOD_ROOT" rev-parse HEAD)" = "$BLOOD_COMMIT"
+          chmod +x "$BLOOD_ROOT/bootstrap/seed"
+          echo "$BLOOD_SEED_SHA256  $BLOOD_ROOT/bootstrap/seed" | sha256sum -c -
+          echo "$BLOOD_RUNTIME_SHA256  $BLOOD_ROOT/bootstrap/libblood_runtime_blood.a" | sha256sum -c -
+
+      - name: Install Pawl 0.6.0 oracle
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" "pawl-gate==0.6.0" "pytest==9.1.1"
+          "$RUNNER_TEMP/venv/bin/pawl" --version
+          "$RUNNER_TEMP/venv/bin/python" -m pytest --version
+          command -v python
+          python --version
+
+      - name: Fetch Pawl 0.6.0 demo sources
+        run: |
+          need_fetch=0
+          if [ ! -d "$PAWL_SRC/examples/demo" ]; then
+            need_fetch=1
+          elif ! git -C "$PAWL_SRC" rev-parse --verify HEAD >/dev/null 2>&1; then
+            need_fetch=1
+          elif [ "$(git -C "$PAWL_SRC" rev-parse HEAD)" != "$PAWL_ORACLE_COMMIT" ]; then
+            need_fetch=1
+          fi
+          if [ "$need_fetch" -eq 1 ]; then
+            rm -rf "$PAWL_SRC"
+            git clone --filter=blob:none https://github.com/Zero-State-LLC/pawl.git "$PAWL_SRC"
+            git -C "$PAWL_SRC" checkout --detach "$PAWL_ORACLE_COMMIT"
+          fi
+          test "$(git -C "$PAWL_SRC" rev-parse HEAD)" = "$PAWL_ORACLE_COMMIT"
+          test -d "$PAWL_SRC/examples/demo"
+
+      - name: Build pawl-blood
+        run: ./scripts/build.sh
+
+      - name: Unit tests
+        run: ./scripts/test_unit.sh
+
+      - name: Mutation harness
+        run: ./scripts/mutate_harness.sh
+
+      - name: Differential harness vs Pawl 0.6.0
+        run: ./tests/diff/run_diff.sh
