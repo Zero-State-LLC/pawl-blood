@@ -1,0 +1,119 @@
+mod strutil;
+mod json;
+mod glob;
+mod baseline;
+mod junit;
+mod sha256;
+mod regex_lite;
+mod config;
+mod check;
+mod effects;
+mod handlers_mock;
+
+fn expect(cond: bool, msg: &str) {
+    if !cond {
+        panic(msg);
+    }
+}
+
+fn test_json_nested() {
+    let doc: json.JsonDoc = json.parse("{\"a\":1,\"b\":{\"c\":[true,false,\"x\"]}}");
+    expect(doc.ok, "json parse");
+    let b: i32 = json.object_get(&doc, doc.root, "b");
+    let c: i32 = json.object_get(&doc, b, "c");
+    expect(json.count_of(&doc, c) == 3, "array count");
+    expect(str_eq(json.text_of(&doc, json.child_at(&doc, c, 2)).as_str(), "x"), "array string");
+}
+
+fn test_json_reject() {
+    let doc: json.JsonDoc = json.parse("{");
+    expect(!doc.ok, "truncated json must fail");
+}
+
+fn test_glob() {
+    expect(glob.glob_match("tests/test_calc.py", "tests/**"), "tests glob");
+    expect(glob.glob_match("pkg/conftest.py", "**/conftest.py"), "conftest glob");
+    expect(glob.glob_match("conftest.py", "**/conftest.py"), "root conftest");
+    expect(!glob.glob_match("calc/__init__.py", "tests/**"), "non-test");
+}
+
+fn test_sha256() {
+    expect(str_eq(sha256.hex_digest("abc").as_str(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "sha256 abc");
+}
+
+fn test_junit() {
+    let xml: &str = "<testsuites><testsuite failures=\"1\"><testcase classname=\"tests.test_calc\" name=\"test_add\" file=\"tests/test_calc.py\" /><testcase classname=\"tests.test_calc\" name=\"test_mean_empty\" file=\"tests/test_calc.py\"><failure message=\"x\">fail</failure></testcase></testsuite></testsuites>";
+    let jr: junit.JunitResult = junit.parse(xml, true);
+    expect(jr.ok, "junit ok");
+    expect(jr.ids.len() == 2, "two ids");
+    expect(junit.failing_count(&jr) == 1, "one failure");
+    expect(str_eq(jr.ids[1].as_str(), "tests/test_calc.py::test_mean_empty"), "node id");
+}
+
+fn test_baseline_repo() {
+    let text: &str = file_read_to_string("/tmp/pawl-blood-deps/pawl/pawl.baseline.json");
+    let copied: String = strutil.copy_str(text);
+    let bl: baseline.Baseline = baseline.parse_baseline(copied.as_str(), "pawl.baseline.json");
+    expect(bl.ok, "repo baseline parses");
+    expect(bl.suites.len() == 1, "one suite");
+    expect(bl.suites[0].collected == 243, "243 collected");
+    expect(bl.suites[0].collected_ids.len() == 243, "243 ids");
+}
+
+fn test_baseline_inconsistent() {
+    let bl: baseline.Baseline = baseline.parse_baseline("{\"pawl_baseline\":1,\"suites\":{\"t\":{\"failures\":2,\"failing_ids\":[\"a\"],\"collected\":0,\"identity\":\"ids\",\"collected_ids\":[]}}}", "t");
+    expect(!bl.ok, "inconsistent baseline rejected");
+}
+
+fn test_config_demo() {
+    let text: &str = file_read_to_string("/tmp/pawl-blood-deps/pawl/examples/demo/pawl.toml");
+    let copied: String = strutil.copy_str(text);
+    let cfg: config.Config = config.parse_config(copied.as_str(), "/tmp/demo", "pawl.toml");
+    expect(cfg.ok, "demo config");
+    expect(cfg.suites.len() == 2, "two suites");
+    expect(cfg.metrics.len() == 1, "one metric");
+}
+
+fn test_regex_metric() {
+    let n: i32 = regex_lite.count_lines("^\\S+:\\d+:\\d+: T001 ", "calc/__init__.py:18:5: T001 # TODO: x\nnope\n");
+    expect(n == 1, "count-regex");
+}
+
+fn test_check_new_failure() {
+    // Pure rule: a failing id absent from the baseline is NEW_FAILURE.
+    let mut base_fail: Vec<String> = Vec.new();
+    base_fail.push(strutil.copy_str("known"));
+    let mut now_fail: Vec<String> = Vec.new();
+    now_fail.push(strutil.copy_str("known"));
+    now_fail.push(strutil.copy_str("new"));
+    let mut new_ids: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < now_fail.len() {
+        if !strutil.vec_contains(&base_fail, now_fail[i].as_str()) {
+            new_ids.push(strutil.copy_string(&now_fail[i]));
+        }
+        i = i + 1;
+    }
+    expect(new_ids.len() == 1, "new failure detected");
+    expect(str_eq(new_ids[0].as_str(), "new"), "new failure id");
+}
+
+fn main() -> i32 {
+    test_json_nested();
+    test_json_reject();
+    test_glob();
+    test_sha256();
+    test_junit();
+    test_baseline_repo();
+    test_baseline_inconsistent();
+    test_config_demo();
+    test_regex_metric();
+    test_check_new_failure();
+    // Clock mock smoke: handler installs and returns a scalar day count.
+    let days: i64 = with handlers_mock.MockClock { days: 20000 } handle {
+        perform effects.Clock.today_days()
+    };
+    expect(days == 20000, "mock clock");
+    println_str("unit tests passed");
+    0
+}

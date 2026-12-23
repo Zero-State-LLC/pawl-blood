@@ -1,0 +1,208 @@
+mod strutil;
+mod json;
+mod check;
+mod guard;
+mod sys;
+mod effects;
+
+fn emit_ids(out: &mut String, ids: &Vec<String>) {
+    out.push(91 as char);
+    let mut n: usize = ids.len();
+    if n > 25 { n = 25; }
+    let mut i: usize = 0;
+    while i < n {
+        if i > 0 { out.push(44 as char); }
+        json.escape_into(out, ids[i].as_str());
+        i = i + 1;
+    }
+    out.push(93 as char);
+}
+
+pub fn check_json(r: &check.CheckReport) -> String / {effects.Clock} {
+    let mut now: String = String.new();
+    perform effects.Clock.now_iso(&mut now);
+    let mut out: String = String.new();
+    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"check\",\n");
+    out.push_str("  \"status\": ");
+    json.escape_into(&mut out, r.status.as_str());
+    out.push_str(",\n  \"exit_code\": ");
+    out.push_str(strutil.i64_to_string(r.exit_code as i64).as_str());
+    out.push_str(",\n  \"generated_at\": ");
+    json.escape_into(&mut out, now.as_str());
+    out.push_str(",\n  \"config_source\": ");
+    json.escape_into(&mut out, r.config_source.as_str());
+    out.push_str(",\n  \"error\": ");
+    json.escape_into(&mut out, r.error.as_str());
+    out.push_str(",\n  \"problems\": [\n");
+    let mut i: usize = 0;
+    while i < r.problems.len() {
+        if i > 0 { out.push_str(",\n"); }
+        out.push_str("    {\"code\": ");
+        json.escape_into(&mut out, r.problems[i].code.as_str());
+        out.push_str(", \"subject\": ");
+        json.escape_into(&mut out, r.problems[i].subject.as_str());
+        out.push_str(", \"message\": ");
+        json.escape_into(&mut out, r.problems[i].message.as_str());
+        out.push_str(", \"ids\": ");
+        emit_ids(&mut out, &r.problems[i].ids);
+        out.push_str(", \"ids_total\": ");
+        out.push_str(strutil.i64_to_string(r.problems[i].ids.len() as i64).as_str());
+        out.push(125 as char);
+        i = i + 1;
+    }
+    out.push_str("\n  ],\n  \"notes\": [");
+    i = 0;
+    while i < r.notes.len() {
+        if i > 0 { out.push_str(", "); }
+        json.escape_into(&mut out, r.notes[i].as_str());
+        i = i + 1;
+    }
+    out.push_str("],\n  \"suites\": [");
+    i = 0;
+    while i < r.suite_names.len() {
+        if i > 0 { out.push_str(", "); }
+        out.push_str("{\"name\": ");
+        json.escape_into(&mut out, r.suite_names[i].as_str());
+        out.push_str(", \"failures\": ");
+        out.push_str(strutil.i64_to_string(r.suite_failures[i] as i64).as_str());
+        out.push_str(", \"baseline_failures\": ");
+        out.push_str(strutil.i64_to_string(r.suite_base_failures[i] as i64).as_str());
+        out.push_str(", \"collected\": ");
+        out.push_str(strutil.i64_to_string(r.suite_collected[i] as i64).as_str());
+        out.push_str(", \"baseline_collected\": ");
+        out.push_str(strutil.i64_to_string(r.suite_base_collected[i] as i64).as_str());
+        out.push(125 as char);
+        i = i + 1;
+    }
+    out.push_str("],\n  \"metrics\": [");
+    i = 0;
+    while i < r.metric_names.len() {
+        if i > 0 { out.push_str(", "); }
+        out.push_str("{\"name\": ");
+        json.escape_into(&mut out, r.metric_names[i].as_str());
+        out.push_str(", \"value\": ");
+        out.push_str(strutil.f64_to_g(r.metric_values[i]).as_str());
+        out.push_str(", \"baseline\": ");
+        out.push_str(strutil.f64_to_g(r.metric_baselines[i]).as_str());
+        out.push_str(", \"direction\": ");
+        json.escape_into(&mut out, r.metric_dirs[i].as_str());
+        out.push(125 as char);
+        i = i + 1;
+    }
+    out.push_str("]\n}\n");
+    out
+}
+
+pub fn guard_json(r: &guard.GuardReport) -> String / {effects.Clock} {
+    let mut now: String = String.new();
+    perform effects.Clock.now_iso(&mut now);
+    let mut out: String = String.new();
+    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"guard\",\n");
+    out.push_str("  \"status\": ");
+    json.escape_into(&mut out, r.status.as_str());
+    out.push_str(",\n  \"exit_code\": ");
+    out.push_str(strutil.i64_to_string(r.exit_code as i64).as_str());
+    out.push_str(",\n  \"generated_at\": ");
+    json.escape_into(&mut out, now.as_str());
+    out.push_str(",\n  \"base\": ");
+    json.escape_into(&mut out, r.base.as_str());
+    out.push_str(",\n  \"error\": ");
+    json.escape_into(&mut out, r.error.as_str());
+    out.push_str(",\n  \"findings\": [\n");
+    let mut i: usize = 0;
+    while i < r.findings.len() {
+        if i > 0 { out.push_str(",\n"); }
+        out.push_str("    {\"rule\": ");
+        json.escape_into(&mut out, r.findings[i].rule.as_str());
+        out.push_str(", \"severity\": ");
+        json.escape_into(&mut out, r.findings[i].severity.as_str());
+        out.push_str(", \"path\": ");
+        json.escape_into(&mut out, r.findings[i].path.as_str());
+        out.push_str(", \"message\": ");
+        json.escape_into(&mut out, r.findings[i].message.as_str());
+        out.push(125 as char);
+        i = i + 1;
+    }
+    out.push_str("\n  ]\n}\n");
+    out
+}
+
+pub fn check_text(r: &check.CheckReport) -> String {
+    let mut out: String = String.new();
+    out.push_str("pawl-blood check: ");
+    out.push_str(r.status.as_str());
+    out.push(10 as char);
+    if r.error.len() > 0 {
+        out.push_str("error: ");
+        out.push_str(r.error.as_str());
+        out.push(10 as char);
+    }
+    let mut i: usize = 0;
+    while i < r.problems.len() {
+        out.push_str("- ");
+        out.push_str(r.problems[i].code.as_str());
+        out.push(32 as char);
+        out.push_str(r.problems[i].subject.as_str());
+        out.push_str(": ");
+        out.push_str(r.problems[i].message.as_str());
+        out.push(10 as char);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn guard_text(r: &guard.GuardReport) -> String {
+    let mut out: String = String.new();
+    out.push_str("pawl-blood guard: ");
+    out.push_str(r.status.as_str());
+    out.push(10 as char);
+    if r.error.len() > 0 {
+        out.push_str("error: ");
+        out.push_str(r.error.as_str());
+        out.push(10 as char);
+    }
+    let mut i: usize = 0;
+    while i < r.findings.len() {
+        if str_eq(r.findings[i].severity.as_str(), "info") {
+            i = i + 1;
+            continue;
+        }
+        out.push_str("- ");
+        out.push_str(r.findings[i].rule.as_str());
+        out.push(32 as char);
+        out.push_str(r.findings[i].path.as_str());
+        out.push_str(": ");
+        out.push_str(r.findings[i].message.as_str());
+        out.push(10 as char);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn problem_codes(r: &check.CheckReport) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < r.problems.len() {
+        if !strutil.vec_contains(&out, r.problems[i].code.as_str()) {
+            out.push(strutil.copy_string(&r.problems[i].code));
+        }
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut out);
+    out
+}
+
+pub fn finding_codes(r: &guard.GuardReport) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < r.findings.len() {
+        if str_eq(r.findings[i].severity.as_str(), "block") {
+            if !strutil.vec_contains(&out, r.findings[i].rule.as_str()) {
+                out.push(strutil.copy_string(&r.findings[i].rule));
+            }
+        }
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut out);
+    out
+}

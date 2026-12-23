@@ -1,0 +1,464 @@
+// pawl.toml subset: tables, array-of-tables, strings, arrays, ints, floats, bools,
+// inline tables. Cursor is struct state. Unknown syntax fails closed.
+
+mod strutil;
+mod json;
+
+pub struct TomlSrc {
+    bytes: Vec<u8>,
+    pos: usize,
+    len: usize,
+    err: String,
+    ok: bool,
+}
+
+pub struct TomlDoc {
+    json: json.JsonDoc,
+    ok: bool,
+    err: String,
+}
+
+fn src_new(input: &str) -> TomlSrc {
+    let src_bytes = input.as_bytes();
+    let mut bytes: Vec<u8> = Vec.new();
+    let mut i: usize = 0;
+    while i < src_bytes.len() {
+        bytes.push(src_bytes[i]);
+        i = i + 1;
+    }
+    TomlSrc { bytes: bytes, pos: 0, len: src_bytes.len(), err: String.new(), ok: true }
+}
+
+fn fail(s: &mut TomlSrc, msg: &str) {
+    if s.ok {
+        s.ok = false;
+        s.err = strutil.copy_str(msg);
+    }
+}
+
+fn peek(s: &mut TomlSrc) -> u8 {
+    if s.pos >= s.len { 0 } else { s.bytes[s.pos] }
+}
+
+fn advance(s: &mut TomlSrc) -> u8 {
+    if s.pos >= s.len { return 0; }
+    let b: u8 = s.bytes[s.pos];
+    s.pos = s.pos + 1;
+    b
+}
+
+fn skip_ws_line(s: &mut TomlSrc) {
+    while s.pos < s.len {
+        let b: u8 = s.bytes[s.pos];
+        if b == 32 || b == 9 || b == 13 {
+            s.pos = s.pos + 1;
+        } else if b == 35 {
+            while s.pos < s.len && s.bytes[s.pos] != 10 {
+                s.pos = s.pos + 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn skip_blank(s: &mut TomlSrc) {
+    let mut more: bool = true;
+    while more {
+        skip_ws_line(s);
+        if peek(s) == 10 {
+            advance(s);
+        } else {
+            more = false;
+        }
+    }
+}
+
+fn parse_basic_string(s: &mut TomlSrc) -> String {
+    if advance(s) != 34 {
+        fail(s, "expected string");
+        return String.new();
+    }
+    let mut out: String = String.new();
+    while s.pos < s.len {
+        let b: u8 = advance(s);
+        if b == 34 {
+            return out;
+        }
+        if b == 92 {
+            let e: u8 = advance(s);
+            if e == 110 { out.push(10 as char); }
+            else if e == 116 { out.push(9 as char); }
+            else if e == 114 { out.push(13 as char); }
+            else if e == 34 { out.push(34 as char); }
+            else if e == 92 { out.push(92 as char); }
+            else { out.push(e as char); }
+        } else if b == 10 {
+            fail(s, "unterminated string");
+            return out;
+        } else {
+            out.push(b as char);
+        }
+    }
+    fail(s, "unterminated string");
+    out
+}
+
+fn parse_bare_key(s: &mut TomlSrc) -> String {
+    let mut out: String = String.new();
+    while s.pos < s.len {
+        let b: u8 = peek(s);
+        let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45;
+        if !ok { break; }
+        out.push(advance(s) as char);
+    }
+    if out.len() == 0 {
+        fail(s, "expected key");
+    }
+    out
+}
+
+fn parse_key(s: &mut TomlSrc) -> String {
+    skip_ws_line(s);
+    if peek(s) == 34 {
+        parse_basic_string(s)
+    } else {
+        parse_bare_key(s)
+    }
+}
+
+// Build JSON text from TOML so we reuse the verified JSON DOM.
+fn emit_json_string(out: &mut String, s: &str) {
+    json.escape_into(out, s);
+}
+
+fn parse_value_json(s: &mut TomlSrc, out: &mut String) {
+    skip_ws_line(s);
+    let b: u8 = peek(s);
+    if b == 34 {
+        let v: String = parse_basic_string(s);
+        emit_json_string(out, v.as_str());
+        return;
+    }
+    if b == 91 {
+        parse_array_json(s, out);
+        return;
+    }
+    if b == 123 {
+        parse_inline_json(s, out);
+        return;
+    }
+    if b == 116 {
+        // true
+        advance(s); advance(s); advance(s); advance(s);
+        out.push_str("true");
+        return;
+    }
+    if b == 102 {
+        advance(s); advance(s); advance(s); advance(s); advance(s);
+        out.push_str("false");
+        return;
+    }
+    // number
+    let mut num: String = String.new();
+    if peek(s) == 45 || peek(s) == 43 {
+        num.push(advance(s) as char);
+    }
+    let mut saw: bool = false;
+    while s.pos < s.len {
+        let c: u8 = peek(s);
+        if (c >= 48 && c <= 57) || c == 46 {
+            num.push(advance(s) as char);
+            saw = true;
+        } else {
+            break;
+        }
+    }
+    if !saw {
+        fail(s, "expected value");
+        out.push_str("null");
+        return;
+    }
+    out.push_str(num.as_str());
+}
+
+fn parse_array_json(s: &mut TomlSrc, out: &mut String) {
+    advance(s); // [
+    out.push(91 as char);
+    skip_array_ws(s);
+    let mut first: bool = true;
+    while s.ok && peek(s) != 93 && s.pos < s.len {
+        if !first { out.push(44 as char); }
+        first = false;
+        parse_value_json(s, out);
+        skip_array_ws(s);
+        if peek(s) == 44 {
+            advance(s);
+            skip_array_ws(s);
+        } else {
+            break;
+        }
+    }
+    skip_array_ws(s);
+    if peek(s) != 93 {
+        fail(s, "expected ]");
+    } else {
+        advance(s);
+    }
+    out.push(93 as char);
+}
+
+fn skip_array_ws(s: &mut TomlSrc) {
+    let mut more: bool = true;
+    while more {
+        skip_ws_line(s);
+        if peek(s) == 10 {
+            advance(s);
+        } else {
+            more = false;
+        }
+    }
+}
+
+fn parse_inline_json(s: &mut TomlSrc, out: &mut String) {
+    advance(s); // {
+    out.push(123 as char);
+    skip_ws_line(s);
+    let mut first: bool = true;
+    while s.ok && peek(s) != 125 && s.pos < s.len {
+        if !first { out.push(44 as char); }
+        first = false;
+        let key: String = parse_key(s);
+        skip_ws_line(s);
+        if peek(s) != 61 {
+            fail(s, "expected = in inline table");
+            break;
+        }
+        advance(s);
+        emit_json_string(out, key.as_str());
+        out.push(58 as char);
+        parse_value_json(s, out);
+        skip_ws_line(s);
+        if peek(s) == 44 {
+            advance(s);
+            skip_ws_line(s);
+        } else {
+            break;
+        }
+    }
+    if peek(s) != 125 {
+        fail(s, "expected }");
+    } else {
+        advance(s);
+    }
+    out.push(125 as char);
+}
+
+// We accumulate TOML into a JSON object:
+// { "pawl": {...}, "suite": [ {...}, ... ], "metric": [...], "preflight": {...}, "guard": {...} }
+// Implementation strategy: build JSON text then parse with json.parse.
+
+pub fn parse(input: &str) -> TomlDoc {
+    let mut s: TomlSrc = src_new(input);
+    // Represent the document as nested JSON text.
+    // Root keys and current table path.
+    let mut json_text: String = String.new();
+    json_text.push(123 as char);
+
+    // We'll collect top-level tables as JSON fragments keyed by name.
+    // Simpler two-pass: convert entire TOML to a JSON object using a stack of paths.
+    let converted: String = toml_to_json(&mut s);
+    if !s.ok {
+        return TomlDoc { json: json.parse("{}"), ok: false, err: s.err };
+    }
+    let doc: json.JsonDoc = json.parse(converted.as_str());
+    if !doc.ok {
+        return TomlDoc { json: doc, ok: false, err: strutil.copy_str("internal TOML conversion failed") };
+    }
+    TomlDoc { json: doc, ok: true, err: String.new() }
+}
+
+fn toml_to_json(s: &mut TomlSrc) -> String {
+    // Collect entries as (path, key, json_value) then assemble.
+    // Path is like "pawl" or "suite.0" or "".
+    let mut paths: Vec<String> = Vec.new();
+    let mut keys: Vec<String> = Vec.new();
+    let mut vals: Vec<String> = Vec.new();
+    let mut array_counts_name: Vec<String> = Vec.new();
+    let mut array_counts_n: Vec<i32> = Vec.new();
+    let mut current: String = String.new();
+
+    skip_blank(s);
+    while s.ok && s.pos < s.len {
+        skip_blank(s);
+        if s.pos >= s.len { break; }
+        if peek(s) == 91 {
+            advance(s);
+            let mut is_array: bool = false;
+            if peek(s) == 91 {
+                is_array = true;
+                advance(s);
+            }
+            let name: String = parse_key(s);
+            skip_ws_line(s);
+            if is_array {
+                if peek(s) != 93 { fail(s, "expected ]]"); }
+                advance(s);
+                if peek(s) != 93 { fail(s, "expected ]]"); }
+                advance(s);
+                let idx: i32 = bump_count(&mut array_counts_name, &mut array_counts_n, name.as_str());
+                current = strutil.copy_string(&name);
+                current.push(46 as char);
+                current.push_str(strutil.i64_to_string(idx as i64).as_str());
+            } else {
+                if peek(s) != 93 { fail(s, "expected ]"); }
+                advance(s);
+                current = name;
+            }
+        } else {
+            let key: String = parse_key(s);
+            skip_ws_line(s);
+            if peek(s) != 61 {
+                fail(s, "expected =");
+                break;
+            }
+            advance(s);
+            let mut val: String = String.new();
+            parse_value_json(s, &mut val);
+            paths.push(strutil.copy_string(&current));
+            keys.push(key);
+            vals.push(val);
+        }
+        skip_ws_line(s);
+        if peek(s) == 10 {
+            advance(s);
+        }
+        skip_blank(s);
+    }
+    assemble_json(&paths, &keys, &vals, &array_counts_name, &array_counts_n)
+}
+
+fn bump_count(names: &mut Vec<String>, ns: &mut Vec<i32>, name: &str) -> i32 {
+    let mut i: usize = 0;
+    while i < names.len() {
+        if str_eq(names[i].as_str(), name) {
+            let n: i32 = ns[i];
+            ns[i] = n + 1;
+            return n;
+        }
+        i = i + 1;
+    }
+    names.push(strutil.copy_str(name));
+    ns.push(1);
+    0
+}
+
+fn assemble_json(
+    paths: &Vec<String>,
+    keys: &Vec<String>,
+    vals: &Vec<String>,
+    array_names: &Vec<String>,
+    array_ns: &Vec<i32>
+) -> String {
+    let mut out: String = String.new();
+    out.push(123 as char);
+    let mut first_top: bool = true;
+
+    // scalar/table top-level keys with empty path
+    // plus named tables
+    // plus array tables
+
+    // Empty-path keys
+    let mut i: usize = 0;
+    let mut wrote_empty: bool = false;
+    while i < paths.len() {
+        if paths[i].len() == 0 {
+            if !first_top { out.push(44 as char); }
+            first_top = false;
+            json.escape_into(&mut out, keys[i].as_str());
+            out.push(58 as char);
+            out.push_str(vals[i].as_str());
+            wrote_empty = true;
+        }
+        i = i + 1;
+    }
+
+    // Unique table names that are not arrays: paths without a dot, or the prefix before dot?
+    // Paths: "pawl", "preflight", "guard", "suite.0"
+    let mut tables: Vec<String> = Vec.new();
+    i = 0;
+    while i < paths.len() {
+        if paths[i].len() > 0 && strutil.index_of(paths[i].as_str(), ".") < 0 {
+            if !strutil.vec_contains(&tables, paths[i].as_str()) {
+                tables.push(strutil.copy_string(&paths[i]));
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < tables.len() {
+        if !first_top { out.push(44 as char); }
+        first_top = false;
+        json.escape_into(&mut out, tables[i].as_str());
+        out.push(58 as char);
+        emit_table(&mut out, tables[i].as_str(), paths, keys, vals);
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < array_names.len() {
+        if !first_top { out.push(44 as char); }
+        first_top = false;
+        json.escape_into(&mut out, array_names[i].as_str());
+        out.push(58 as char);
+        out.push(91 as char);
+        let n: i32 = array_ns[i];
+        let mut k: i32 = 0;
+        while k < n {
+            if k > 0 { out.push(44 as char); }
+            let mut p: String = strutil.copy_string(&array_names[i]);
+            p.push(46 as char);
+            p.push_str(strutil.i64_to_string(k as i64).as_str());
+            emit_table(&mut out, p.as_str(), paths, keys, vals);
+            k = k + 1;
+        }
+        out.push(93 as char);
+        i = i + 1;
+    }
+
+    out.push(125 as char);
+    out
+}
+
+fn emit_table(out: &mut String, path: &str, paths: &Vec<String>, keys: &Vec<String>, vals: &Vec<String>) {
+    out.push(123 as char);
+    let mut first: bool = true;
+    let mut i: usize = 0;
+    while i < paths.len() {
+        if str_eq(paths[i].as_str(), path) {
+            if !first { out.push(44 as char); }
+            first = false;
+            json.escape_into(out, keys[i].as_str());
+            out.push(58 as char);
+            out.push_str(vals[i].as_str());
+        }
+        i = i + 1;
+    }
+    out.push(125 as char);
+}
+
+pub fn doc_json(doc: &TomlDoc) -> json.JsonDoc {
+    // Can't easily copy JsonDoc without clone. Callers should use parse and then
+    // we expose fields via helpers.
+    json.parse("{}")
+}
+
+pub fn root_ok(doc: &TomlDoc) -> bool { doc.ok }
+pub fn err_of(doc: &TomlDoc) -> String { strutil.copy_string(&doc.err) }
+
+// Re-parse stored JSON by keeping the original? We stored JsonDoc inside TomlDoc.
+// Provide accessors that use doc.json.
+
+pub fn get(doc: &TomlDoc, key: &str) -> i32 {
+    json.object_get(&doc.json, doc.json.root, key)
+}

@@ -1,0 +1,125 @@
+mod strutil;
+mod glob;
+mod sha256;
+mod json;
+
+pub fn is_contract_doc(doc: &str) -> bool {
+    let lines: Vec<String> = strutil.split_lines(doc);
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let t: String = strutil.trim(lines[i].as_str());
+        if strutil.starts_with(t.as_str(), "pawl: contract") {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn normalize_doc(doc: &str) -> String {
+    let lines: Vec<String> = strutil.split_lines(doc);
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if i > 0 { out.push(10 as char); }
+        // rstrip
+        let bytes = lines[i].as_bytes();
+        let mut end: usize = bytes.len();
+        while end > 0 && (bytes[end - 1] == 32 || bytes[end - 1] == 9) {
+            end = end - 1;
+        }
+        out.push_str(strutil.substr(lines[i].as_str(), 0, end).as_str());
+        i = i + 1;
+    }
+    out
+}
+
+pub fn docstring_hash(doc: &str) -> String {
+    sha256.hex_digest(normalize_doc(doc).as_str())
+}
+
+// Extract marked docstrings: qualname -> hash. Best-effort scanner, not a full AST.
+pub fn contract_docstrings(source: &str, names: &mut Vec<String>, hashes: &mut Vec<String>) {
+    let lines: Vec<String> = strutil.split_lines(source);
+    // module docstring
+    let mut i: usize = 0;
+    while i < lines.len() && strutil.trim(lines[i].as_str()).len() == 0 {
+        i = i + 1;
+    }
+    if i < lines.len() {
+        let t: String = strutil.trim(lines[i].as_str());
+        if strutil.starts_with(t.as_str(), "\"\"\"") || strutil.starts_with(t.as_str(), "'''") {
+            let doc: String = read_docstring(&lines, &mut i);
+            if is_contract_doc(doc.as_str()) {
+                names.push(strutil.copy_str("<module>"));
+                hashes.push(docstring_hash(doc.as_str()));
+            }
+        }
+    }
+    i = 0;
+    while i < lines.len() {
+        let t: String = strutil.trim(lines[i].as_str());
+        let mut kind: String = String.new();
+        if strutil.starts_with(t.as_str(), "def ") { kind = strutil.copy_str("def "); }
+        if strutil.starts_with(t.as_str(), "async def ") { kind = strutil.copy_str("async def "); }
+        if strutil.starts_with(t.as_str(), "class ") { kind = strutil.copy_str("class "); }
+        if kind.len() > 0 {
+            let rest: String = strutil.substr(t.as_str(), kind.len(), t.as_bytes().len());
+            let mut name: String = String.new();
+            let rb = rest.as_bytes();
+            let mut k: usize = 0;
+            while k < rb.len() && rb[k] != 40 && rb[k] != 58 && rb[k] != 32 {
+                name.push(rb[k] as char);
+                k = k + 1;
+            }
+            // look ahead for docstring
+            let mut j: usize = i + 1;
+            while j < lines.len() && strutil.trim(lines[j].as_str()).len() == 0 {
+                j = j + 1;
+            }
+            if j < lines.len() {
+                let dt: String = strutil.trim(lines[j].as_str());
+                if strutil.starts_with(dt.as_str(), "\"\"\"") || strutil.starts_with(dt.as_str(), "'''") {
+                    let mut jj: usize = j;
+                    let doc: String = read_docstring(&lines, &mut jj);
+                    if is_contract_doc(doc.as_str()) {
+                        names.push(name);
+                        hashes.push(docstring_hash(doc.as_str()));
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn read_docstring(lines: &Vec<String>, i: &mut usize) -> String {
+    let first: String = strutil.trim(lines[*i].as_str());
+    let quote: String = if strutil.starts_with(first.as_str(), "\"\"\"") { strutil.copy_str("\"\"\"") } else { strutil.copy_str("'''") };
+    let mut body: String = String.new();
+    let after: String = strutil.substr(first.as_str(), 3, first.as_bytes().len());
+    if strutil.contains(after.as_str(), quote.as_str()) {
+        let idx: i32 = strutil.index_of(after.as_str(), quote.as_str());
+        *i = *i + 1;
+        return strutil.substr(after.as_str(), 0, idx as usize);
+    }
+    body.push_str(after.as_str());
+    let mut j: usize = *i + 1;
+    while j < lines.len() {
+        body.push(10 as char);
+        if strutil.contains(lines[j].as_str(), quote.as_str()) {
+            let idx: i32 = strutil.index_of(lines[j].as_str(), quote.as_str());
+            body.push_str(strutil.substr(lines[j].as_str(), 0, idx as usize).as_str());
+            *i = j + 1;
+            return body;
+        }
+        body.push_str(lines[j].as_str());
+        j = j + 1;
+    }
+    *i = j;
+    body
+}
+
+pub fn file_hash(text: &str) -> String {
+    sha256.hex_digest(text)
+}

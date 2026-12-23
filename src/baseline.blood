@@ -1,0 +1,272 @@
+mod strutil;
+mod json;
+mod sys;
+
+pub struct SuiteBase {
+    name: String,
+    failing_ids: Vec<String>,
+    collected: i32,
+    collected_ids: Vec<String>,
+    skipped_ids: Vec<String>,
+    identity: String,
+    confirmed_orders: i32,
+    order_dependent: Vec<String>,
+}
+
+pub struct Quarantine {
+    suite: String,
+    test_id: String,
+    reason: String,
+    expires: String,
+}
+
+pub struct MetricBase {
+    name: String,
+    value: f64,
+    direction: String,
+}
+
+pub struct Baseline {
+    ok: bool,
+    err: String,
+    suites: Vec<SuiteBase>,
+    metrics: Vec<MetricBase>,
+    quarantine: Vec<Quarantine>,
+    updated: String,
+}
+
+fn fail_b(b: &mut Baseline, msg: &str) {
+    if b.ok {
+        b.ok = false;
+        b.err = strutil.copy_str(msg);
+    }
+}
+
+pub fn parse_baseline(text: &str, source: &str) -> Baseline {
+    let mut b: Baseline = Baseline {
+        ok: true,
+        err: String.new(),
+        suites: Vec.new(),
+        metrics: Vec.new(),
+        quarantine: Vec.new(),
+        updated: String.new(),
+    };
+    let doc: json.JsonDoc = json.parse(text);
+    if !doc.ok {
+        let mut m: String = strutil.copy_str(source);
+        m.push_str(": invalid JSON: ");
+        m.push_str(doc.err.as_str());
+        fail_b(&mut b, m.as_str());
+        return b;
+    }
+    if json.kind_of(&doc, doc.root) != 5 {
+        fail_b(&mut b, "not a pawl baseline (schema 1)");
+        return b;
+    }
+    let schema: i32 = json.object_get(&doc, doc.root, "pawl_baseline");
+    if schema < 0 || json.kind_of(&doc, schema) != 2 || json.as_i64(&doc, schema) != 1 {
+        let mut m: String = strutil.copy_str(source);
+        m.push_str(": not a pawl baseline (schema 1)");
+        fail_b(&mut b, m.as_str());
+        return b;
+    }
+    let upd: i32 = json.object_get(&doc, doc.root, "updated");
+    if upd >= 0 && json.kind_of(&doc, upd) == 3 {
+        b.updated = json.text_of(&doc, upd);
+    }
+    let suites: i32 = json.object_get(&doc, doc.root, "suites");
+    if suites >= 0 {
+        if json.kind_of(&doc, suites) != 5 {
+            fail_b(&mut b, "suites must be an object");
+            return b;
+        }
+        let n: i32 = json.count_of(&doc, suites);
+        let mut i: i32 = 0;
+        while i < n {
+            let name: String = json.key_at(&doc, suites, i);
+            let node: i32 = json.child_at(&doc, suites, i);
+            if json.kind_of(&doc, node) != 5 {
+                fail_b(&mut b, "suite must be an object");
+                return b;
+            }
+            let failing_id: i32 = json.object_get(&doc, node, "failing_ids");
+            let mut failing: Vec<String> = Vec.new();
+            if failing_id >= 0 {
+                if !json.is_string_list(&doc, failing_id) {
+                    fail_b(&mut b, "failing_ids must be a list of strings");
+                    return b;
+                }
+                failing = json.string_list(&doc, failing_id);
+            }
+            let failures_id: i32 = json.object_get(&doc, node, "failures");
+            let mut failures: i32 = failing.len() as i32;
+            if failures_id >= 0 {
+                failures = json.as_i64(&doc, failures_id) as i32;
+            }
+            if failures != (failing.len() as i32) {
+                let mut m: String = strutil.copy_str(source);
+                m.push_str(": suite ");
+                m.push_str(name.as_str());
+                m.push_str(" failures count does not match failing IDs");
+                fail_b(&mut b, m.as_str());
+                return b;
+            }
+            let identity: String = {
+                let idn: i32 = json.object_get(&doc, node, "identity");
+                if idn >= 0 && json.kind_of(&doc, idn) == 3 { json.text_of(&doc, idn) } else { strutil.copy_str("ids") }
+            };
+            let collected_ids_id: i32 = json.object_get(&doc, node, "collected_ids");
+            let mut collected_ids: Vec<String> = Vec.new();
+            if collected_ids_id >= 0 {
+                if !json.is_string_list(&doc, collected_ids_id) {
+                    fail_b(&mut b, "collected_ids must be a list of strings");
+                    return b;
+                }
+                collected_ids = json.string_list(&doc, collected_ids_id);
+            }
+            let collected_id: i32 = json.object_get(&doc, node, "collected");
+            let mut collected: i32 = 0;
+            if collected_id >= 0 { collected = json.as_i64(&doc, collected_id) as i32; }
+            if str_eq(identity.as_str(), "ids") && (collected_ids.len() as i32) != collected {
+                let mut m: String = strutil.copy_str(source);
+                m.push_str(": suite ");
+                m.push_str(name.as_str());
+                m.push_str(" collected count does not match IDs");
+                fail_b(&mut b, m.as_str());
+                return b;
+            }
+            let skipped_id: i32 = json.object_get(&doc, node, "skipped_ids");
+            let mut skipped: Vec<String> = Vec.new();
+            if skipped_id >= 0 {
+                skipped = json.string_list(&doc, skipped_id);
+            }
+            let od_id: i32 = json.object_get(&doc, node, "order_dependent");
+            let mut od: Vec<String> = Vec.new();
+            if od_id >= 0 { od = json.string_list(&doc, od_id); }
+            let co_id: i32 = json.object_get(&doc, node, "confirmed_orders");
+            let mut co: i32 = 1;
+            if co_id >= 0 { co = json.as_i64(&doc, co_id) as i32; }
+            b.suites.push(SuiteBase {
+                name: name,
+                failing_ids: failing,
+                collected: collected,
+                collected_ids: collected_ids,
+                skipped_ids: skipped,
+                identity: identity,
+                confirmed_orders: co,
+                order_dependent: od,
+            });
+            i = i + 1;
+        }
+    }
+    let metrics: i32 = json.object_get(&doc, doc.root, "metrics");
+    if metrics >= 0 && json.kind_of(&doc, metrics) == 5 {
+        let n: i32 = json.count_of(&doc, metrics);
+        let mut i: i32 = 0;
+        while i < n {
+            let name: String = json.key_at(&doc, metrics, i);
+            let node: i32 = json.child_at(&doc, metrics, i);
+            let vid: i32 = json.object_get(&doc, node, "value");
+            let did: i32 = json.object_get(&doc, node, "direction");
+            if vid < 0 || json.kind_of(&doc, vid) != 2 {
+                fail_b(&mut b, "metric needs a numeric value");
+                return b;
+            }
+            if did < 0 || json.kind_of(&doc, did) != 3 {
+                fail_b(&mut b, "metric needs direction");
+                return b;
+            }
+            let direction: String = json.text_of(&doc, did);
+            if !str_eq(direction.as_str(), "down") && !str_eq(direction.as_str(), "up") {
+                fail_b(&mut b, "metric needs direction down or up");
+                return b;
+            }
+            b.metrics.push(MetricBase {
+                name: name,
+                value: json.as_f64(&doc, vid),
+                direction: direction,
+            });
+            i = i + 1;
+        }
+    }
+    let qid: i32 = json.object_get(&doc, doc.root, "quarantine");
+    if qid >= 0 && json.kind_of(&doc, qid) == 4 {
+        let n: i32 = json.count_of(&doc, qid);
+        let mut i: i32 = 0;
+        while i < n {
+            let node: i32 = json.child_at(&doc, qid, i);
+            let suite: i32 = json.object_get(&doc, node, "suite");
+            let tid: i32 = json.object_get(&doc, node, "id");
+            let reason: i32 = json.object_get(&doc, node, "reason");
+            let exp: i32 = json.object_get(&doc, node, "expires");
+            if suite < 0 || tid < 0 || reason < 0 || exp < 0 {
+                fail_b(&mut b, "invalid quarantine entry");
+                return b;
+            }
+            let expires: String = json.text_of(&doc, exp);
+            if sys.iso_to_days(expires.as_str()) < 0 {
+                fail_b(&mut b, "invalid quarantine entry");
+                return b;
+            }
+            b.quarantine.push(Quarantine {
+                suite: json.text_of(&doc, suite),
+                test_id: json.text_of(&doc, tid),
+                reason: json.text_of(&doc, reason),
+                expires: expires,
+            });
+            i = i + 1;
+        }
+    }
+    b
+}
+
+pub fn find_suite(b: &Baseline, name: &str) -> i32 {
+    let mut i: usize = 0;
+    while i < b.suites.len() {
+        if str_eq(b.suites[i].name.as_str(), name) {
+            return i as i32;
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+pub fn find_metric(b: &Baseline, name: &str) -> i32 {
+    let mut i: usize = 0;
+    while i < b.metrics.len() {
+        if str_eq(b.metrics[i].name.as_str(), name) {
+            return i as i32;
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+pub fn quarantine_ok(b: &Baseline, max_days: i32, today_days: i64, source: &str) -> String {
+    let mut i: usize = 0;
+    while i < b.quarantine.len() {
+        let exp: i64 = sys.iso_to_days(b.quarantine[i].expires.as_str());
+        if exp - today_days > (max_days as i64) {
+            let mut m: String = strutil.copy_str(source);
+            m.push_str(": quarantine expires too far from today");
+            return m;
+        }
+        i = i + 1;
+    }
+    String.new()
+}
+
+pub fn active_quarantine(b: &Baseline, suite: &str, today_days: i64) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < b.quarantine.len() {
+        if str_eq(b.quarantine[i].suite.as_str(), suite) {
+            let exp: i64 = sys.iso_to_days(b.quarantine[i].expires.as_str());
+            if exp >= today_days {
+                out.push(strutil.copy_string(&b.quarantine[i].test_id));
+            }
+        }
+        i = i + 1;
+    }
+    out
+}

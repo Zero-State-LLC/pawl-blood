@@ -1,0 +1,175 @@
+mod strutil;
+mod junit;
+mod sys;
+mod effects;
+
+pub struct SuiteRun {
+    ids: Vec<String>,
+    outcomes: Vec<String>,
+    exit_code: i32,
+    order: String,
+    ok: bool,
+    err: String,
+}
+
+fn plugin_source() -> String {
+    strutil.copy_str("import os\nimport random\n\ndef pytest_collection_modifyitems(session, config, items):\n    mode = os.environ.get(\"PAWL_TEST_ORDER\", \"\")\n    if mode == \"reverse\":\n        items.reverse()\n    elif mode.startswith(\"random:\"):\n        random.Random(int(mode.split(\":\", 1)[1])).shuffle(items)\n")
+}
+
+fn outcome_of(run: &SuiteRun, id: &str) -> String {
+    let mut i: usize = 0;
+    while i < run.ids.len() {
+        if str_eq(run.ids[i].as_str(), id) {
+            return strutil.copy_string(&run.outcomes[i]);
+        }
+        i = i + 1;
+    }
+    String.new()
+}
+
+pub fn run_pytest(
+    command: &Vec<String>,
+    root: &str,
+    cwd: &str,
+    timeout: i32,
+    order: &str
+) -> SuiteRun / {effects.Fs, effects.Proc} {
+    let mut result: SuiteRun = SuiteRun {
+        ids: Vec.new(),
+        outcomes: Vec.new(),
+        exit_code: 0,
+        order: strutil.copy_str(order),
+        ok: true,
+        err: String.new(),
+    };
+    let mut tmp: String = String.new();
+    if !perform effects.Fs.mkdtemp(&mut tmp) {
+        result.ok = false;
+        result.err = strutil.copy_str("could not create scratch directory");
+        return result;
+    }
+    let mut report: String = strutil.copy_string(&tmp);
+    report.push_str("/junit.xml");
+    let mut argv: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < command.len() {
+        argv.push(strutil.copy_string(&command[i]));
+        i = i + 1;
+    }
+    let mut has_rootdir: bool = false;
+    i = 0;
+    while i < command.len() {
+        if strutil.starts_with(command[i].as_str(), "--rootdir") {
+            has_rootdir = true;
+        }
+        i = i + 1;
+    }
+    let mut work: String = strutil.copy_str(root);
+    if cwd.as_bytes().len() > 0 && !str_eq(cwd, ".") {
+        work = strutil.join_slash(root, cwd);
+    }
+    if !has_rootdir {
+        let real: String = sys.realpath_string(work.as_str());
+        let mut rd: String = strutil.copy_str("--rootdir=");
+        rd.push_str(real.as_str());
+        argv.push(rd);
+    }
+    let mut junit_arg: String = strutil.copy_str("--junitxml=");
+    junit_arg.push_str(report.as_str());
+    argv.push(junit_arg);
+    argv.push(strutil.copy_str("-o"));
+    argv.push(strutil.copy_str("junit_family=xunit1"));
+    argv.push(strutil.copy_str("-p"));
+    argv.push(strutil.copy_str("no:cacheprovider"));
+
+    let mut env: Vec<String> = Vec.new();
+    if !str_eq(order, "default") {
+        let mut plugin_path: String = strutil.copy_string(&tmp);
+        plugin_path.push_str("/_pawl_pytest_order.py");
+        perform effects.Fs.write(plugin_path.as_str(), plugin_source().as_str());
+        let mut pp: String = strutil.copy_str("PYTHONPATH=");
+        pp.push_str(tmp.as_str());
+        env.push(pp);
+        let mut ord: String = strutil.copy_str("PAWL_TEST_ORDER=");
+        ord.push_str(order);
+        env.push(ord);
+        argv.push(strutil.copy_str("-p"));
+        argv.push(strutil.copy_str("_pawl_pytest_order"));
+    }
+
+    let mut out: String = String.new();
+    let mut err: String = String.new();
+    let code: i32 = perform effects.Proc.run(&argv, work.as_str(), timeout, &env, &mut out, &mut err);
+    result.exit_code = code;
+    if code == 127 {
+        result.ok = false;
+        result.err = strutil.copy_str("command not found");
+        perform effects.Fs.remove_tree(tmp.as_str());
+        return result;
+    }
+    if code == 124 {
+        result.ok = false;
+        result.err = strutil.copy_str("pytest timed out");
+        perform effects.Fs.remove_tree(tmp.as_str());
+        return result;
+    }
+    if code != 0 && code != 1 && code != 2 && code != 5 {
+        result.ok = false;
+        let mut m: String = strutil.copy_str("pytest exited ");
+        m.push_str(strutil.i64_to_string(code as i64).as_str());
+        result.err = m;
+        perform effects.Fs.remove_tree(tmp.as_str());
+        return result;
+    }
+    if !perform effects.Fs.exists(report.as_str()) {
+        result.ok = false;
+        result.err = strutil.copy_str("pytest wrote no JUnit report");
+        perform effects.Fs.remove_tree(tmp.as_str());
+        return result;
+    }
+    if sys.is_symlink(report.as_str()) || !sys.is_regular_file(report.as_str()) {
+        result.ok = false;
+        result.err = strutil.copy_str("JUnit report must be a regular file");
+        perform effects.Fs.remove_tree(tmp.as_str());
+        return result;
+    }
+    if sys.lstat_nlink(report.as_str()) > 1 {
+        result.ok = false;
+        result.err = strutil.copy_str("JUnit report must not be a hard link");
+        perform effects.Fs.remove_tree(tmp.as_str());
+        return result;
+    }
+    let mut xml: String = String.new();
+    let rc: i32 = perform effects.Fs.read(report.as_str(), &mut xml);
+    perform effects.Fs.remove_tree(tmp.as_str());
+    if rc != 0 {
+        result.ok = false;
+        result.err = strutil.copy_str("JUnit report not written");
+        return result;
+    }
+    let parsed: junit.JunitResult = junit.parse(xml.as_str(), true);
+    if !parsed.ok {
+        result.ok = false;
+        result.err = parsed.err;
+        return result;
+    }
+    result.ids = parsed.ids;
+    result.outcomes = parsed.outcomes;
+    let failing: i32 = junit.failing_count_ids(&result.outcomes);
+    if code == 5 && result.ids.len() > 0 {
+        result.ok = false;
+        result.err = strutil.copy_str("pytest exited 5 (no tests collected) but the report lists test cases");
+        return result;
+    }
+    if code == 0 && failing > 0 {
+        result.ok = false;
+        result.err = strutil.copy_str("pytest exited 0 but the report lists failures; refusing to guess");
+        return result;
+    }
+    if (code == 1 || code == 2) && failing == 0 {
+        result.ok = false;
+        result.err = strutil.copy_str("pytest exited with failures but no failure was parsed");
+        return result;
+    }
+    result
+}

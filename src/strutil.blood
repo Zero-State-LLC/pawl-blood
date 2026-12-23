@@ -1,0 +1,404 @@
+// Byte-oriented string helpers. No effects.
+
+pub fn copy_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        out.push(bytes[i] as char);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn copy_string(s: &String) -> String {
+    copy_str(s.as_str())
+}
+
+pub fn eq(a: &str, b: &str) -> bool {
+    str_eq(a, b)
+}
+
+pub fn eq_string(a: &String, b: &str) -> bool {
+    str_eq(a.as_str(), b)
+}
+
+pub fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+pub fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+pub fn is_blank(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if !is_space(bytes[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn trim(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let len: usize = bytes.len();
+    let mut lo: usize = 0;
+    while lo < len && is_space(bytes[lo]) {
+        lo = lo + 1;
+    }
+    let mut hi: usize = len;
+    while hi > lo && is_space(bytes[hi - 1]) {
+        hi = hi - 1;
+    }
+    substr(text, lo, hi)
+}
+
+pub fn substr(text: &str, start: usize, end: usize) -> String {
+    let bytes = text.as_bytes();
+    let mut out: String = String.new();
+    let stop: usize = if end > bytes.len() { bytes.len() } else { end };
+    let mut i: usize = start;
+    while i < stop {
+        out.push(bytes[i] as char);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn starts_with(text: &str, prefix: &str) -> bool {
+    let a = text.as_bytes();
+    let b = prefix.as_bytes();
+    if b.len() > a.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn ends_with(text: &str, suffix: &str) -> bool {
+    let a = text.as_bytes();
+    let b = suffix.as_bytes();
+    if b.len() > a.len() {
+        return false;
+    }
+    let off: usize = a.len() - b.len();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if a[off + i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn contains(hay: &str, needle: &str) -> bool {
+    index_of(hay, needle) >= 0
+}
+
+pub fn index_of(hay: &str, needle: &str) -> i32 {
+    let a = hay.as_bytes();
+    let b = needle.as_bytes();
+    if b.len() == 0 {
+        return 0;
+    }
+    if b.len() > a.len() {
+        return 0 - 1;
+    }
+    let last: usize = a.len() - b.len();
+    let mut i: usize = 0;
+    while i <= last {
+        let mut j: usize = 0;
+        let mut ok: bool = true;
+        while j < b.len() {
+            if a[i + j] != b[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return i as i32;
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+pub fn split_lines(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut lines: Vec<String> = Vec.new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == 10 {
+            let mut end: usize = i;
+            if end > start && bytes[end - 1] == 13 {
+                end = end - 1;
+            }
+            lines.push(substr(text, start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < bytes.len() || bytes.len() == 0 {
+        if start <= bytes.len() {
+            if start < bytes.len() || lines.len() == 0 {
+                lines.push(substr(text, start, bytes.len()));
+            }
+        }
+    }
+    lines
+}
+
+pub fn split_char(text: &str, delim: u8) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut parts: Vec<String> = Vec.new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == delim {
+            parts.push(substr(text, start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    parts.push(substr(text, start, bytes.len()));
+    parts
+}
+
+pub fn join_slash(a: &str, b: &str) -> String {
+    let mut out: String = copy_str(a);
+    if out.len() > 0 {
+        let bytes = out.as_bytes();
+        if bytes[out.len() - 1] != 47 {
+            out.push(47 as char);
+        }
+    }
+    out.push_str(b);
+    out
+}
+
+pub fn basename(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut i: usize = bytes.len();
+    while i > 0 {
+        i = i - 1;
+        if bytes[i] == 47 {
+            return substr(path, i + 1, bytes.len());
+        }
+    }
+    copy_str(path)
+}
+
+pub fn replace_char(text: &str, from: u8, to: u8) -> String {
+    let bytes = text.as_bytes();
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == from {
+            out.push(to as char);
+        } else {
+            out.push(bytes[i] as char);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn parse_i64(text: &str) -> i64 {
+    let bytes = text.as_bytes();
+    let mut i: usize = 0;
+    let mut neg: bool = false;
+    if bytes.len() > 0 && bytes[0] == 45 {
+        neg = true;
+        i = 1;
+    }
+    let mut n: i64 = 0;
+    while i < bytes.len() {
+        if !is_digit(bytes[i]) {
+            break;
+        }
+        n = n * 10 + ((bytes[i] - 48) as i64);
+        i = i + 1;
+    }
+    if neg { 0 - n } else { n }
+}
+
+pub fn parse_f64(text: &str) -> f64 {
+    let bytes = text.as_bytes();
+    let mut i: usize = 0;
+    let mut neg: bool = false;
+    if bytes.len() > 0 && bytes[0] == 45 {
+        neg = true;
+        i = 1;
+    }
+    let mut n: f64 = 0.0;
+    while i < bytes.len() && is_digit(bytes[i]) {
+        n = n * 10.0 + ((bytes[i] - 48) as f64);
+        i = i + 1;
+    }
+    if i < bytes.len() && bytes[i] == 46 {
+        i = i + 1;
+        let mut place: f64 = 0.1;
+        while i < bytes.len() && is_digit(bytes[i]) {
+            n = n + ((bytes[i] - 48) as f64) * place;
+            place = place * 0.1;
+            i = i + 1;
+        }
+    }
+    if neg { 0.0 - n } else { n }
+}
+
+pub fn i64_to_string(n: i64) -> String {
+    if n == 0 {
+        return copy_str("0");
+    }
+    let mut neg: bool = false;
+    let mut v: i64 = n;
+    if v < 0 {
+        neg = true;
+        v = 0 - v;
+    }
+    let mut digits: Vec<u8> = Vec.new();
+    while v > 0 {
+        digits.push(((v % 10) as u8) + 48);
+        v = v / 10;
+    }
+    let mut out: String = String.new();
+    if neg {
+        out.push(45 as char);
+    }
+    let mut i: usize = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i] as char);
+    }
+    out
+}
+
+pub fn f64_to_g(n: f64) -> String {
+    // Match Python's :g for typical Pawl metric values (ints print without .0).
+    let as_i: i64 = n as i64;
+    if (as_i as f64) == n {
+        return i64_to_string(as_i);
+    }
+    // Fallback: a few decimal places.
+    let mut out: String = i64_to_string(as_i);
+    out.push(46 as char);
+    let mut frac: f64 = n - (as_i as f64);
+    if frac < 0.0 {
+        frac = 0.0 - frac;
+    }
+    let mut k: i32 = 0;
+    while k < 6 {
+        frac = frac * 10.0;
+        let d: i32 = frac as i32;
+        out.push(((d as u8) + 48) as char);
+        frac = frac - (d as f64);
+        k = k + 1;
+    }
+    out
+}
+
+pub fn json_escape(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b: u8 = bytes[i];
+        if b == 34 {
+            out.push_str("\\\"");
+        } else if b == 92 {
+            out.push_str("\\\\");
+        } else if b == 10 {
+            out.push_str("\\n");
+        } else if b == 13 {
+            out.push_str("\\r");
+        } else if b == 9 {
+            out.push_str("\\t");
+        } else if b < 32 {
+            out.push_str("\\u00");
+            let hi: u8 = b / 16;
+            let lo: u8 = b % 16;
+            out.push(hex_digit(hi) as char);
+            out.push(hex_digit(lo) as char);
+        } else {
+            out.push(b as char);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { n + 48 } else { n - 10 + 97 }
+}
+
+pub fn vec_contains(items: &Vec<String>, needle: &str) -> bool {
+    let mut i: usize = 0;
+    while i < items.len() {
+        if str_eq(items[i].as_str(), needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn sort_strings(items: &mut Vec<String>) {
+    let n: usize = items.len();
+    if n < 2 {
+        return;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        let mut j: usize = i;
+        while j > 0 {
+            if str_lt(items[j].as_str(), items[j - 1].as_str()) {
+                let a: String = copy_string(&items[j]);
+                let b: String = copy_string(&items[j - 1]);
+                items[j] = b;
+                items[j - 1] = a;
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+pub fn str_lt(a: &str, b: &str) -> bool {
+    let aa = a.as_bytes();
+    let bb = b.as_bytes();
+    let n: usize = if aa.len() < bb.len() { aa.len() } else { bb.len() };
+    let mut i: usize = 0;
+    while i < n {
+        if aa[i] < bb[i] {
+            return true;
+        }
+        if aa[i] > bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    aa.len() < bb.len()
+}
+
+pub fn strip_prefix_slash(path: &str) -> String {
+    if starts_with(path, "./") {
+        return substr(path, 2, path.as_bytes().len());
+    }
+    copy_str(path)
+}

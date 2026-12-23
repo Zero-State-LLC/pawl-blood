@@ -1,0 +1,69 @@
+mod strutil;
+mod json;
+mod sys;
+mod effects;
+mod config;
+
+pub fn run_preflight(cfg: &config.Config) -> String / {effects.Proc} {
+    let mut i: usize = 0;
+    while i < cfg.preflight_imports.len() {
+        let modname: String = strutil.copy_string(&cfg.preflight_imports[i].module);
+        let expect: String = strutil.copy_string(&cfg.preflight_imports[i].expect_under);
+        let probe: String = strutil.copy_str("import importlib.util, json, os, sys\nspec = importlib.util.find_spec(sys.argv[1])\nlocs = []\nif spec is not None:\n    locs = list(spec.submodule_search_locations or [])\n    if spec.origin and spec.origin not in ('namespace', 'built-in', 'frozen'):\n        if spec.submodule_search_locations:\n            locs.append(spec.origin)\n        else:\n            locs.append(os.path.dirname(spec.origin))\nreal = [os.path.realpath(p) for p in locs]\nprint(json.dumps({'found': spec is not None, 'locations': real, 'python': sys.executable}))\n");
+        let mut argv: Vec<String> = Vec.new();
+        argv.push(strutil.copy_string(&cfg.preflight_python));
+        argv.push(strutil.copy_str("-c"));
+        argv.push(probe);
+        argv.push(modname);
+        let mut out: String = String.new();
+        let mut err: String = String.new();
+        let empty: Vec<String> = Vec.new();
+        let code: i32 = perform effects.Proc.run(&argv, cfg.root.as_str(), 120, &empty, &mut out, &mut err);
+        if code != 0 {
+            let mut m: String = strutil.copy_str("preflight: could not probe ");
+            m.push_str(cfg.preflight_imports[i].module.as_str());
+            return m;
+        }
+        let lines: Vec<String> = strutil.split_lines(out.as_str());
+        let mut last: String = String.new();
+        let mut li: usize = 0;
+        while li < lines.len() {
+            if strutil.trim(lines[li].as_str()).len() > 0 {
+                last = strutil.copy_string(&lines[li]);
+            }
+            li = li + 1;
+        }
+        let doc: json.JsonDoc = json.parse(last.as_str());
+        if !doc.ok {
+            return strutil.copy_str("preflight: probe output is not JSON");
+        }
+        let found_id: i32 = json.object_get(&doc, doc.root, "found");
+        let locs_id: i32 = json.object_get(&doc, doc.root, "locations");
+        let found: bool = found_id >= 0 && json.flag_of(&doc, found_id) != 0;
+        let mut want: String = strutil.copy_string(&cfg.root);
+        if !str_eq(expect.as_str(), ".") {
+            want = strutil.join_slash(cfg.root.as_str(), expect.as_str());
+        }
+        want = sys.realpath_string(want.as_str());
+        let mut ok: bool = found;
+        if locs_id < 0 || json.count_of(&doc, locs_id) == 0 {
+            ok = false;
+        } else {
+            let n: i32 = json.count_of(&doc, locs_id);
+            let mut k: i32 = 0;
+            while k < n {
+                let loc: String = json.text_of(&doc, json.child_at(&doc, locs_id, k));
+                if !strutil.starts_with(loc.as_str(), want.as_str()) {
+                    ok = false;
+                }
+                k = k + 1;
+            }
+        }
+        if !ok {
+            let mut m: String = strutil.copy_str("preflight: module does not resolve under expected path");
+            return m;
+        }
+        i = i + 1;
+    }
+    String.new()
+}

@@ -1,0 +1,37 @@
+// Data tables for guard rules. A 0.6.0 bump should mostly edit these lists.
+
+mod strutil;
+
+pub fn skip_needles() -> Vec<String> {
+    let mut v: Vec<String> = Vec.new();
+    v.push(strutil.copy_str("@pytest.mark.skip"));
+    v.push(strutil.copy_str("@pytest.mark.skipif"));
+    v.push(strutil.copy_str("@pytest.mark.xfail"));
+    v.push(strutil.copy_str("pytest.skip("));
+    v.push(strutil.copy_str("pytest.xfail("));
+    v.push(strutil.copy_str("pytest.importorskip("));
+    v.push(strutil.copy_str("pytestmark"));
+    v.push(strutil.copy_str("@unittest.skip"));
+    v.push(strutil.copy_str("@unittest.skipIf"));
+    v.push(strutil.copy_str("@unittest.skipUnless"));
+    v.push(strutil.copy_str("@unittest.expectedFailure"));
+    v.push(strutil.copy_str(".skipTest("));
+    v
+}
+
+pub fn skip_labels() -> Vec<String> {
+    let mut v: Vec<String> = Vec.new();
+    v.push(strutil.copy_str("pytest skip/xfail marker"));
+    v.push(strutil.copy_str("pytest skip/xfail marker"));
+    v.push(strutil.copy_str("pytest skip/xfail marker"));
+    v.push(strutil.copy_str("pytest runtime skip"));
+    v.push(strutil.copy_str("pytest runtime skip"));
+    v.push(strutil.copy_str("pytest runtime skip"));
+    v.push(strutil.copy_str("module-level pytest marker"));
+    v.push(strutil.copy_str("unittest skip"));
+    v.push(strutil.copy_str("unittest skip"));
+    v.push(strutil.copy_str("unittest skip"));
+    v.push(strutil.copy_str("unittest skip"));
+    v.push(strutil.copy_str("unittest skipTest"));
+    v
+}

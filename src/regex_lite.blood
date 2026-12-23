@@ -1,0 +1,156 @@
+// Tiny regex subset for Pawl metric extracts and skip-marker scans:
+// literals, ^ $, ., \d \s \S \w, *, +, character classes [..], and escaped chars.
+
+mod strutil;
+
+fn class_match(pat: &str, pi: usize, ch: u8, next_i: &mut usize) -> bool {
+    let p = pat.as_bytes();
+    // pi points at '['
+    let mut j: usize = pi + 1;
+    let mut neg: bool = false;
+    if j < p.len() && (p[j] == 94 || p[j] == 33) {
+        neg = true;
+        j = j + 1;
+    }
+    let mut matched: bool = false;
+    while j < p.len() && p[j] != 93 {
+        if j + 2 < p.len() && p[j + 1] == 45 && p[j + 2] != 93 {
+            if ch >= p[j] && ch <= p[j + 2] { matched = true; }
+            j = j + 3;
+        } else {
+            if ch == p[j] { matched = true; }
+            j = j + 1;
+        }
+    }
+    if j < p.len() && p[j] == 93 { j = j + 1; }
+    *next_i = j;
+    if neg { !matched } else { matched }
+}
+
+fn atom_match(pat: &str, pi: usize, text: &str, ti: usize, next_p: &mut usize, next_t: &mut usize) -> bool {
+    let p = pat.as_bytes();
+    let t = text.as_bytes();
+    if pi >= p.len() { return false; }
+    if ti > t.len() { return false; }
+    let pc: u8 = p[pi];
+    if pc == 92 && pi + 1 < p.len() {
+        *next_p = pi + 2;
+        if ti >= t.len() { return false; }
+        let e: u8 = p[pi + 1];
+        let ch: u8 = t[ti];
+        let ok: bool = if e == 100 { ch >= 48 && ch <= 57 }
+            else if e == 115 { ch == 32 || ch == 9 || ch == 10 || ch == 13 }
+            else if e == 83 { !(ch == 32 || ch == 9 || ch == 10 || ch == 13) }
+            else if e == 119 { (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 }
+            else { ch == e };
+        if ok { *next_t = ti + 1; return true; }
+        return false;
+    }
+    if pc == 46 {
+        *next_p = pi + 1;
+        if ti >= t.len() { return false; }
+        *next_t = ti + 1;
+        return true;
+    }
+    if pc == 91 {
+        let mut np: usize = pi;
+        *next_p = pi;
+        if ti >= t.len() { return false; }
+        let ok: bool = class_match(pat, pi, t[ti], &mut np);
+        *next_p = np;
+        if ok { *next_t = ti + 1; return true; }
+        return false;
+    }
+    *next_p = pi + 1;
+    if ti >= t.len() { return false; }
+    if t[ti] == pc {
+        *next_t = ti + 1;
+        return true;
+    }
+    false
+}
+
+fn match_here(pat: &str, pi: usize, text: &str, ti: usize) -> bool {
+    let p = pat.as_bytes();
+    let t = text.as_bytes();
+    if pi >= p.len() { return true; }
+    if p[pi] == 36 && pi + 1 == p.len() { // $
+        return ti == t.len();
+    }
+    // atom + optional * or +
+    let mut np: usize = pi;
+    let mut nt: usize = ti;
+    // quantify?
+    // peek next after atom
+    let atom_start: usize = pi;
+    // compute atom end without consuming text
+    let mut dummy_t: usize = ti;
+    let mut atom_end: usize = pi;
+    let _ = atom_match(pat, pi, text, ti, &mut atom_end, &mut dummy_t);
+    let mut quant: u8 = 0;
+    if atom_end < p.len() && (p[atom_end] == 42 || p[atom_end] == 43) {
+        quant = p[atom_end];
+    }
+    if quant == 42 || quant == 43 {
+        // greedy
+        let mut positions: Vec<usize> = Vec.new();
+        positions.push(ti);
+        let mut cur: usize = ti;
+        let mut more: bool = true;
+        while more {
+            let mut npi: usize = atom_start;
+            let mut nti: usize = cur;
+            if atom_match(pat, atom_start, text, cur, &mut npi, &mut nti) && nti > cur {
+                cur = nti;
+                positions.push(cur);
+            } else {
+                more = false;
+            }
+        }
+        let min_count: usize = if quant == 43 { 1 } else { 0 };
+        let mut k: usize = positions.len();
+        while k > 0 {
+            k = k - 1;
+            if k >= min_count {
+                if match_here(pat, atom_end + 1, text, positions[k]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if atom_match(pat, pi, text, ti, &mut np, &mut nt) {
+        return match_here(pat, np, text, nt);
+    }
+    false
+}
+
+pub fn search(pat: &str, text: &str) -> bool {
+    let anchored: bool = strutil.starts_with(pat, "^");
+    let body: String = if anchored { strutil.substr(pat, 1, pat.as_bytes().len()) } else { strutil.copy_str(pat) };
+    if anchored {
+        return match_here(body.as_str(), 0, text, 0);
+    }
+    let t = text.as_bytes();
+    let mut i: usize = 0;
+    while i <= t.len() {
+        if match_here(body.as_str(), 0, text, i) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn count_lines(pat: &str, text: &str) -> i32 {
+    let lines: Vec<String> = strutil.split_lines(text);
+    let mut n: i32 = 0;
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if search(pat, lines[i].as_str()) {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
