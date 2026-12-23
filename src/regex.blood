@@ -1,0 +1,595 @@
+// Linear-time regex for metric extracts and guard pattern tables.
+//
+// parse -> AST -> program -> thread-list VM (Pike). All threads advance one byte
+// at a time, so matching is O(program * text) in time and O(program) in memory,
+// and cannot loop. Threads keep Python's priority order, so the leftmost match
+// and group 1 agree with `re`.
+//
+// Byte oriented, MULTILINE always on. Supported: literals, . [] () (?:) (?P<n>)
+// | * + ? {m,n} and their lazy forms, ^ $ \b \B \d \D \s \S \w \W \A \Z and
+// escaped punctuation. Anything else (lookaround, back references, inline
+// flags) makes `ok` false: callers fail closed instead of matching nothing.
+
+mod strutil;
+
+// Node and instruction kinds.
+// AST:  0 empty, 1 char, 2 class, 3 cat, 4 alt, 5 repeat, 6 group, 7 assert
+// Code: 1 char(x), 2 class(x), 3 split(x first, y second), 4 jump(x),
+//       5 save(x), 7 assert(x), 8 match
+// Asserts: 0 ^, 1 $, 2 \b, 3 \B, 4 \A, 5 \Z
+
+pub struct Regex {
+    ok: bool,
+    err: String,
+    groups: i32,
+    op: Vec<i32>,
+    x: Vec<i32>,
+    y: Vec<i32>,
+    sets: Vec<bool>,
+}
+
+pub struct Match {
+    found: bool,
+    start: usize,
+    end: usize,
+    group_start: i32,
+    group_end: i32,
+}
+
+struct Ast {
+    kind: Vec<i32>,
+    a: Vec<i32>,
+    b: Vec<i32>,
+    lo: Vec<i32>,
+    hi: Vec<i32>,
+    lazy: Vec<bool>,
+}
+
+struct Src {
+    bytes: Vec<u8>,
+    pos: usize,
+    depth: i32,
+}
+
+fn fail(re: &mut Regex, msg: &str) {
+    if re.ok {
+        re.ok = false;
+        re.err = strutil.copy_str(msg);
+    }
+}
+
+fn node(t: &mut Ast, kind: i32, a: i32, b: i32) -> i32 {
+    t.kind.push(kind);
+    t.a.push(a);
+    t.b.push(b);
+    t.lo.push(0);
+    t.hi.push(0);
+    t.lazy.push(false);
+    (t.kind.len() as i32) - 1
+}
+
+fn at(s: &mut Src, off: usize) -> i32 {
+    if s.pos + off < s.bytes.len() { s.bytes[s.pos + off] as i32 } else { 0 - 1 }
+}
+
+fn new_set(re: &mut Regex) -> i32 {
+    let id: i32 = (re.sets.len() / 256) as i32;
+    let mut i: i32 = 0;
+    while i < 256 {
+        re.sets.push(false);
+        i = i + 1;
+    }
+    id
+}
+
+fn add_range(re: &mut Regex, set: i32, lo: i32, hi: i32) {
+    let mut c: i32 = lo;
+    while c <= hi {
+        re.sets[(set * 256 + c) as usize] = true;
+        c = c + 1;
+    }
+}
+
+fn negate(re: &mut Regex, set: i32) {
+    let mut c: i32 = 0;
+    while c < 256 {
+        let k: usize = (set * 256 + c) as usize;
+        re.sets[k] = !re.sets[k];
+        c = c + 1;
+    }
+}
+
+// Add \d \D \s \S \w \W to a set. False when the letter is not a class.
+fn add_class(re: &mut Regex, set: i32, e: i32) -> bool {
+    let low: i32 = if e < 97 { e + 32 } else { e };
+    if low != 100 && low != 115 && low != 119 { return false; }
+    let mut c: i32 = 0;
+    while c < 256 {
+        let b: u8 = c as u8;
+        let inside: bool = if low == 100 { b >= 48 && b <= 57 } else if low == 115 { strutil.is_space(b) } else { strutil.is_word(b) };
+        if inside != (e < 97) { re.sets[(set * 256 + c) as usize] = true; }
+        c = c + 1;
+    }
+    true
+}
+
+// The byte an escape stands for, or -1 when it is not a plain character.
+fn escape_byte(e: i32) -> i32 {
+    if e == 110 { return 10; }
+    if e == 116 { return 9; }
+    if e == 114 { return 13; }
+    if e < 0 || strutil.is_word(e as u8) { return 0 - 1; }
+    e
+}
+
+fn parse_set(s: &mut Src, re: &mut Regex) -> i32 {
+    s.pos = s.pos + 1;
+    let set: i32 = new_set(re);
+    let neg: bool = at(s, 0) == 94;
+    if neg { s.pos = s.pos + 1; }
+    let mut first: bool = true;
+    while re.ok && (first || at(s, 0) != 93) {
+        first = false;
+        let mut lo: i32 = at(s, 0);
+        s.pos = s.pos + 1;
+        if lo < 0 {
+            fail(re, "unterminated character set");
+        } else if lo >= 128 {
+            fail(re, "non-ASCII character in a set");
+        } else {
+            let mut single: bool = true;
+            if lo == 92 {
+                let e: i32 = at(s, 0);
+                s.pos = s.pos + 1;
+                if e >= 0 && add_class(re, set, e) {
+                    single = false;
+                } else {
+                    lo = escape_byte(e);
+                    if lo < 0 { fail(re, "unsupported escape in a set"); }
+                }
+            }
+            if single && re.ok {
+                let mut hi: i32 = lo;
+                if at(s, 0) == 45 && at(s, 1) >= 0 && at(s, 1) != 93 {
+                    s.pos = s.pos + 1;
+                    hi = at(s, 0);
+                    s.pos = s.pos + 1;
+                    if hi == 92 {
+                        hi = escape_byte(at(s, 0));
+                        s.pos = s.pos + 1;
+                    }
+                    if hi < lo || hi >= 128 { fail(re, "bad character range"); }
+                }
+                if re.ok { add_range(re, set, lo, hi); }
+            }
+        }
+    }
+    s.pos = s.pos + 1;
+    if neg { negate(re, set); }
+    set
+}
+
+fn parse_atom(s: &mut Src, t: &mut Ast, re: &mut Regex) -> i32 {
+    let c: i32 = at(s, 0);
+    if c == 40 {
+        s.pos = s.pos + 1;
+        let mut cap: i32 = 0;
+        if at(s, 0) == 63 {
+            if at(s, 1) == 58 {
+                s.pos = s.pos + 2;
+            } else if at(s, 1) == 80 && at(s, 2) == 60 {
+                while at(s, 0) >= 0 && at(s, 0) != 62 { s.pos = s.pos + 1; }
+                s.pos = s.pos + 1;
+                re.groups = re.groups + 1;
+                cap = re.groups;
+            } else {
+                fail(re, "unsupported group");
+                return 0;
+            }
+        } else {
+            re.groups = re.groups + 1;
+            cap = re.groups;
+        }
+        s.depth = s.depth + 1;
+        if s.depth > 50 { fail(re, "groups nested too deep"); return 0; }
+        let inner: i32 = parse_alt(s, t, re);
+        s.depth = s.depth - 1;
+        if at(s, 0) != 41 { fail(re, "missing )"); }
+        s.pos = s.pos + 1;
+        return node(t, 6, inner, cap);
+    }
+    if c == 91 {
+        let set: i32 = parse_set(s, re);
+        return node(t, 2, set, 0);
+    }
+    s.pos = s.pos + 1;
+    if c == 46 {
+        let set: i32 = new_set(re);
+        add_range(re, set, 10, 10);
+        negate(re, set);
+        return node(t, 2, set, 0);
+    }
+    if c == 94 { return node(t, 7, 0, 0); }
+    if c == 36 { return node(t, 7, 1, 0); }
+    if c == 42 || c == 43 || c == 63 {
+        fail(re, "nothing to repeat");
+        return 0;
+    }
+    if c == 92 {
+        let e: i32 = at(s, 0);
+        s.pos = s.pos + 1;
+        if e == 98 { return node(t, 7, 2, 0); }
+        if e == 66 { return node(t, 7, 3, 0); }
+        if e == 65 { return node(t, 7, 4, 0); }
+        if e == 90 { return node(t, 7, 5, 0); }
+        if e == 100 || e == 68 || e == 115 || e == 83 || e == 119 || e == 87 {
+            let set: i32 = new_set(re);
+            add_class(re, set, e);
+            return node(t, 2, set, 0);
+        }
+        let b: i32 = escape_byte(e);
+        if b < 0 { fail(re, "unsupported escape"); return 0; }
+        return node(t, 1, b, 0);
+    }
+    node(t, 1, c, 0)
+}
+
+fn read_int(s: &mut Src) -> i32 {
+    let mut n: i32 = 0 - 1;
+    while at(s, 0) >= 48 && at(s, 0) <= 57 {
+        n = (if n < 0 { 0 } else { n }) * 10 + at(s, 0) - 48;
+        if n > 1000 { n = 1001; }
+        s.pos = s.pos + 1;
+    }
+    n
+}
+
+fn parse_piece(s: &mut Src, t: &mut Ast, re: &mut Regex) -> i32 {
+    let atom: i32 = parse_atom(s, t, re);
+    if !re.ok { return 0; }
+    let q: i32 = at(s, 0);
+    let mut lo: i32 = 0;
+    let mut hi: i32 = 0 - 1;
+    if q == 42 {
+        s.pos = s.pos + 1;
+    } else if q == 43 {
+        lo = 1;
+        s.pos = s.pos + 1;
+    } else if q == 63 {
+        hi = 1;
+        s.pos = s.pos + 1;
+    } else if q == 123 {
+        let mark: usize = s.pos;
+        s.pos = s.pos + 1;
+        lo = read_int(s);
+        hi = lo;
+        let comma: bool = at(s, 0) == 44;
+        if comma {
+            s.pos = s.pos + 1;
+            hi = read_int(s);
+        }
+        if at(s, 0) != 125 || (lo < 0 && !comma) {
+            s.pos = mark; // a literal brace, as in Python
+            return atom;
+        }
+        s.pos = s.pos + 1;
+        if lo < 0 { lo = 0; }
+        if lo > 1000 || hi > 1000 || (hi >= 0 && hi < lo) { fail(re, "bad repeat count"); return 0; }
+    } else {
+        return atom;
+    }
+    let rep: i32 = node(t, 5, atom, 0);
+    t.lo[rep as usize] = lo;
+    t.hi[rep as usize] = hi;
+    if at(s, 0) == 63 {
+        t.lazy[rep as usize] = true;
+        s.pos = s.pos + 1;
+    }
+    let again: i32 = at(s, 0);
+    if again == 42 || again == 43 || again == 63 { fail(re, "multiple repeat"); }
+    rep
+}
+
+fn parse_alt(s: &mut Src, t: &mut Ast, re: &mut Regex) -> i32 {
+    let mut left: i32 = node(t, 0, 0, 0);
+    while re.ok && at(s, 0) >= 0 && at(s, 0) != 124 && at(s, 0) != 41 {
+        let piece: i32 = parse_piece(s, t, re);
+        left = node(t, 3, left, piece);
+    }
+    if re.ok && at(s, 0) == 124 {
+        s.pos = s.pos + 1;
+        let right: i32 = parse_alt(s, t, re);
+        left = node(t, 4, left, right);
+    }
+    left
+}
+
+fn emit(re: &mut Regex, op: i32, x: i32, y: i32) -> i32 {
+    re.op.push(op);
+    re.x.push(x);
+    re.y.push(y);
+    if re.op.len() > 20000 { fail(re, "pattern is too large"); }
+    (re.op.len() as i32) - 1
+}
+
+// A split whose preferred branch is the next instruction unless lazy. The
+// other branch is patched by set_exit.
+fn set_exit(re: &mut Regex, split: i32, lazy: bool) {
+    let here: i32 = re.op.len() as i32;
+    let k: usize = split as usize;
+    if lazy {
+        re.x[k] = here;
+        re.y[k] = split + 1;
+    } else {
+        re.x[k] = split + 1;
+        re.y[k] = here;
+    }
+}
+
+fn compile_node(t: &Ast, id: i32, re: &mut Regex) {
+    if !re.ok { return; }
+    let n: usize = id as usize;
+    let kind: i32 = t.kind[n];
+    if kind == 1 || kind == 2 || kind == 7 {
+        emit(re, kind, t.a[n], 0);
+    } else if kind == 3 {
+        compile_node(t, t.a[n], re);
+        compile_node(t, t.b[n], re);
+    } else if kind == 4 {
+        let split: i32 = emit(re, 3, 0, 0);
+        compile_node(t, t.a[n], re);
+        let jump: i32 = emit(re, 4, 0, 0);
+        set_exit(re, split, false);
+        compile_node(t, t.b[n], re);
+        re.x[jump as usize] = re.op.len() as i32;
+    } else if kind == 5 {
+        let mut i: i32 = 0;
+        while re.ok && i < t.lo[n] {
+            compile_node(t, t.a[n], re);
+            i = i + 1;
+        }
+        if t.hi[n] < 0 {
+            let split: i32 = emit(re, 3, 0, 0);
+            compile_node(t, t.a[n], re);
+            emit(re, 4, split, 0);
+            set_exit(re, split, t.lazy[n]);
+        } else {
+            let mut splits: Vec<i32> = Vec.new();
+            while re.ok && i < t.hi[n] {
+                splits.push(emit(re, 3, 0, 0));
+                compile_node(t, t.a[n], re);
+                i = i + 1;
+            }
+            let mut k: usize = 0;
+            while k < splits.len() {
+                set_exit(re, splits[k], t.lazy[n]);
+                k = k + 1;
+            }
+        }
+    } else if kind == 6 {
+        if t.b[n] == 1 { emit(re, 5, 0, 0); }
+        compile_node(t, t.a[n], re);
+        if t.b[n] == 1 { emit(re, 5, 1, 0); }
+    }
+}
+
+pub fn compile(pattern: &str) -> Regex {
+    let mut re: Regex = Regex {
+        ok: true, err: String.new(), groups: 0,
+        op: Vec.new(), x: Vec.new(), y: Vec.new(), sets: Vec.new(),
+    };
+    let mut s: Src = Src { bytes: strutil.to_bytes(pattern), pos: 0, depth: 0 };
+    let mut t: Ast = Ast {
+        kind: Vec.new(), a: Vec.new(), b: Vec.new(), lo: Vec.new(), hi: Vec.new(), lazy: Vec.new(),
+    };
+    let root: i32 = parse_alt(&mut s, &mut t, &mut re);
+    if re.ok && s.pos < s.bytes.len() { fail(&mut re, "unbalanced )"); }
+    if re.ok { compile_node(&t, root, &mut re); }
+    emit(&mut re, 8, 0, 0);
+    re
+}
+
+fn holds(what: i32, text: &Vec<u8>, p: usize) -> bool {
+    let n: usize = text.len();
+    if what == 0 { return p == 0 || text[p - 1] == 10; }
+    if what == 1 { return p == n || text[p] == 10; }
+    if what == 4 { return p == 0; }
+    if what == 5 { return p == n; }
+    let before: bool = p > 0 && strutil.is_word(text[p - 1]);
+    let after: bool = p < n && strutil.is_word(text[p]);
+    (before != after) == (what == 2)
+}
+
+// Live threads at one text position, highest priority first.
+struct Threads {
+    pc: Vec<i32>,
+    start: Vec<i32>,
+    g0: Vec<i32>,
+    g1: Vec<i32>,
+}
+
+// Scratch for one text. `mark[pc]` is the last position that reached pc, so a
+// pc joins a thread list once. `first` holds the bytes a match can start with.
+struct Search {
+    mark: Vec<i32>,
+    first: Vec<bool>,
+    any_start: bool,
+}
+
+fn no_threads() -> Threads {
+    Threads { pc: Vec.new(), start: Vec.new(), g0: Vec.new(), g1: Vec.new() }
+}
+
+fn no_match() -> Match {
+    Match { found: false, start: 0, end: 0, group_start: 0 - 1, group_end: 0 - 1 }
+}
+
+// Follow jumps, splits, saves, and asserts from `pc0` at position p, and add
+// the consuming instructions reached, in priority order.
+fn add(re: &Regex, text: &Vec<u8>, sc: &mut Search, to: &mut Threads, pc0: i32, p: usize, start: i32, s0: i32, s1: i32) {
+    let mut pcs: Vec<i32> = Vec.new();
+    let mut g0s: Vec<i32> = Vec.new();
+    let mut g1s: Vec<i32> = Vec.new();
+    pcs.push(pc0);
+    g0s.push(s0);
+    g1s.push(s1);
+    while pcs.len() > 0 {
+        let top: usize = pcs.len() - 1;
+        let pc: usize = pcs[top] as usize;
+        let mut g0: i32 = g0s[top];
+        let mut g1: i32 = g1s[top];
+        pcs.pop();
+        g0s.pop();
+        g1s.pop();
+        if sc.mark[pc] != (p as i32) {
+            sc.mark[pc] = p as i32;
+            let op: i32 = re.op[pc];
+            let mut next: i32 = 0 - 1;
+            if op == 3 {
+                pcs.push(re.y[pc]);
+                g0s.push(g0);
+                g1s.push(g1);
+                next = re.x[pc];
+            } else if op == 4 {
+                next = re.x[pc];
+            } else if op == 5 {
+                if re.x[pc] == 0 { g0 = p as i32; } else { g1 = p as i32; }
+                next = (pc as i32) + 1;
+            } else if op == 7 {
+                if holds(re.x[pc], text, p) { next = (pc as i32) + 1; }
+            } else {
+                to.pc.push(pc as i32);
+                to.start.push(start);
+                to.g0.push(g0);
+                to.g1.push(g1);
+            }
+            if next >= 0 {
+                pcs.push(next);
+                g0s.push(g0);
+                g1s.push(g1);
+            }
+        }
+    }
+}
+
+fn new_search(re: &Regex) -> Search {
+    let mut sc: Search = Search { mark: Vec.new(), first: Vec.new(), any_start: false };
+    let mut i: usize = 0;
+    while i < 256 {
+        sc.first.push(false);
+        i = i + 1;
+    }
+    let mut seen: Vec<bool> = Vec.new();
+    i = 0;
+    while i < re.op.len() {
+        sc.mark.push(0 - 1);
+        seen.push(false);
+        i = i + 1;
+    }
+    let mut todo: Vec<i32> = Vec.new();
+    todo.push(0);
+    while todo.len() > 0 {
+        let pc: usize = todo[todo.len() - 1] as usize;
+        todo.pop();
+        if !seen[pc] {
+            seen[pc] = true;
+            let op: i32 = re.op[pc];
+            if op == 1 {
+                sc.first[re.x[pc] as usize] = true;
+            } else if op == 2 {
+                i = 0;
+                while i < 256 {
+                    if re.sets[(re.x[pc] as usize) * 256 + i] { sc.first[i] = true; }
+                    i = i + 1;
+                }
+            } else if op == 8 {
+                sc.any_start = true;
+            } else {
+                if op == 3 { todo.push(re.y[pc]); }
+                todo.push(if op == 3 || op == 4 { re.x[pc] } else { (pc as i32) + 1 });
+            }
+        }
+    }
+    sc
+}
+
+// The leftmost match at or after `from`. With `nonempty`, an empty match at
+// `from` itself does not count.
+fn find(re: &Regex, text: &Vec<u8>, from: usize, nonempty: bool, sc: &mut Search) -> Match {
+    let mut best: Match = no_match();
+    let mut cur: Threads = no_threads();
+    let mut i: usize = 0;
+    while i < sc.mark.len() {
+        sc.mark[i] = 0 - 1;
+        i = i + 1;
+    }
+    let mut p: usize = from;
+    while p <= text.len() {
+        if !best.found && (sc.any_start || (p < text.len() && sc.first[text[p] as usize])) {
+            add(re, text, sc, &mut cur, 0, p, p as i32, 0 - 1, 0 - 1);
+        }
+        if cur.pc.len() > 0 {
+            let mut next: Threads = no_threads();
+            let mut k: usize = 0;
+            while k < cur.pc.len() {
+                let pc: usize = cur.pc[k] as usize;
+                let op: i32 = re.op[pc];
+                if op == 8 {
+                    let empty: bool = cur.start[k] == (p as i32) && p == from;
+                    if !(nonempty && empty) {
+                        best = Match { found: true, start: cur.start[k] as usize, end: p, group_start: cur.g0[k], group_end: cur.g1[k] };
+                        break; // threads after this one have lower priority
+                    }
+                } else if p < text.len() {
+                    let c: i32 = text[p] as i32;
+                    let ok: bool = if op == 1 { c == re.x[pc] } else { re.sets[(re.x[pc] * 256 + c) as usize] };
+                    if ok { add(re, text, sc, &mut next, cur.pc[k] + 1, p + 1, cur.start[k], cur.g0[k], cur.g1[k]); }
+                }
+                k = k + 1;
+            }
+            cur = next;
+        }
+        if best.found && cur.pc.len() == 0 { return best; }
+        p = p + 1;
+    }
+    best
+}
+
+pub fn search(re: &Regex, text: &str) -> bool {
+    if !re.ok { return false; }
+    let bytes: Vec<u8> = strutil.to_bytes(text);
+    let mut sc: Search = new_search(re);
+    find(re, &bytes, 0, false, &mut sc).found
+}
+
+// Python's re.findall: the number of matches, and in `last` the final match's
+// group 1 (or the whole match when the pattern has no group).
+pub fn find_all(re: &Regex, text: &str, last: &mut String) -> i32 {
+    if !re.ok { return 0 - 1; }
+    let bytes: Vec<u8> = strutil.to_bytes(text);
+    let mut sc: Search = new_search(re);
+    let mut count: i32 = 0;
+    let mut from: usize = 0;
+    let mut nonempty: bool = false;
+    while from <= bytes.len() {
+        let m: Match = find(re, &bytes, from, nonempty, &mut sc);
+        if !m.found { return count; }
+        count = count + 1;
+        if re.groups == 0 {
+            *last = strutil.substr(text, m.start, m.end);
+        } else if m.group_start >= 0 && m.group_end >= m.group_start {
+            *last = strutil.substr(text, m.group_start as usize, m.group_end as usize);
+        } else {
+            *last = String.new();
+        }
+        nonempty = m.end == m.start;
+        from = m.end;
+    }
+    count
+}
+
+pub fn count_lines(pattern: &str, text: &str) -> i32 {
+    let re: Regex = compile(pattern);
+    let mut last: String = String.new();
+    find_all(&re, text, &mut last)
+}

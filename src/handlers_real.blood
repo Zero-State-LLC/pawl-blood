@@ -5,7 +5,8 @@ mod effects;
 deep handler RealFs for effects.Fs {
     op read(path, out) {
         *out = String.new();
-        if !file_exists(path) {
+        // A submodule or a symlink to a directory exists but has no text.
+        if !file_exists(path) || sys.is_dir(sys.realpath_string(path).as_str()) {
             resume(1)
         } else {
             let content: &str = file_read_to_string(path);

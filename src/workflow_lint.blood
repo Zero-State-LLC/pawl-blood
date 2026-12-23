@@ -90,9 +90,9 @@ fn lower_copy(text: &str) -> String {
     while i < b.len() {
         let c: u8 = b[i];
         if c >= 65 && c <= 90 {
-            out.push((c + 32) as char);
+            strutil.push_byte(&mut out, c + 32);
         } else {
-            out.push(c as char);
+            strutil.push_byte(&mut out, c);
         }
         i = i + 1;
     }

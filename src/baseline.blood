@@ -24,6 +24,7 @@ pub struct MetricBase {
     name: String,
     value: f64,
     direction: String,
+    extra: String,     // other members, canonical JSON
 }
 
 pub struct Baseline {
@@ -42,15 +43,21 @@ fn fail_b(b: &mut Baseline, msg: &str) {
     }
 }
 
+pub fn empty() -> Baseline {
+    Baseline { ok: true, err: String.new(), suites: Vec.new(), metrics: Vec.new(), quarantine: Vec.new(), updated: String.new() }
+}
+
+// A missing list is empty; anything but a list of strings is an error.
+fn id_list(b: &mut Baseline, doc: &json.JsonDoc, node: i32, key: &str) -> Vec<String> {
+    let id: i32 = json.object_get(doc, node, key);
+    if id >= 0 && !json.is_string_list(doc, id) {
+        fail_b(b, strutil.cat(key, " must be a list of strings", "").as_str());
+    }
+    json.string_list(doc, id)
+}
+
 pub fn parse_baseline(text: &str, source: &str) -> Baseline {
-    let mut b: Baseline = Baseline {
-        ok: true,
-        err: String.new(),
-        suites: Vec.new(),
-        metrics: Vec.new(),
-        quarantine: Vec.new(),
-        updated: String.new(),
-    };
+    let mut b: Baseline = empty();
     let doc: json.JsonDoc = json.parse(text);
     if !doc.ok {
         let mut m: String = strutil.copy_str(source);
@@ -89,15 +96,7 @@ pub fn parse_baseline(text: &str, source: &str) -> Baseline {
                 fail_b(&mut b, "suite must be an object");
                 return b;
             }
-            let failing_id: i32 = json.object_get(&doc, node, "failing_ids");
-            let mut failing: Vec<String> = Vec.new();
-            if failing_id >= 0 {
-                if !json.is_string_list(&doc, failing_id) {
-                    fail_b(&mut b, "failing_ids must be a list of strings");
-                    return b;
-                }
-                failing = json.string_list(&doc, failing_id);
-            }
+            let failing: Vec<String> = id_list(&mut b, &doc, node, "failing_ids");
             let failures_id: i32 = json.object_get(&doc, node, "failures");
             let mut failures: i32 = failing.len() as i32;
             if failures_id >= 0 {
@@ -115,15 +114,7 @@ pub fn parse_baseline(text: &str, source: &str) -> Baseline {
                 let idn: i32 = json.object_get(&doc, node, "identity");
                 if idn >= 0 && json.kind_of(&doc, idn) == 3 { json.text_of(&doc, idn) } else { strutil.copy_str("ids") }
             };
-            let collected_ids_id: i32 = json.object_get(&doc, node, "collected_ids");
-            let mut collected_ids: Vec<String> = Vec.new();
-            if collected_ids_id >= 0 {
-                if !json.is_string_list(&doc, collected_ids_id) {
-                    fail_b(&mut b, "collected_ids must be a list of strings");
-                    return b;
-                }
-                collected_ids = json.string_list(&doc, collected_ids_id);
-            }
+            let collected_ids: Vec<String> = id_list(&mut b, &doc, node, "collected_ids");
             let collected_id: i32 = json.object_get(&doc, node, "collected");
             let mut collected: i32 = 0;
             if collected_id >= 0 { collected = json.as_i64(&doc, collected_id) as i32; }
@@ -135,14 +126,9 @@ pub fn parse_baseline(text: &str, source: &str) -> Baseline {
                 fail_b(&mut b, m.as_str());
                 return b;
             }
-            let skipped_id: i32 = json.object_get(&doc, node, "skipped_ids");
-            let mut skipped: Vec<String> = Vec.new();
-            if skipped_id >= 0 {
-                skipped = json.string_list(&doc, skipped_id);
-            }
-            let od_id: i32 = json.object_get(&doc, node, "order_dependent");
-            let mut od: Vec<String> = Vec.new();
-            if od_id >= 0 { od = json.string_list(&doc, od_id); }
+            let skipped: Vec<String> = id_list(&mut b, &doc, node, "skipped_ids");
+            let od: Vec<String> = id_list(&mut b, &doc, node, "order_dependent");
+            if !b.ok { return b; }
             let co_id: i32 = json.object_get(&doc, node, "confirmed_orders");
             let mut co: i32 = 1;
             if co_id >= 0 { co = json.as_i64(&doc, co_id) as i32; }
@@ -160,12 +146,19 @@ pub fn parse_baseline(text: &str, source: &str) -> Baseline {
         }
     }
     let metrics: i32 = json.object_get(&doc, doc.root, "metrics");
-    if metrics >= 0 && json.kind_of(&doc, metrics) == 5 {
+    if metrics >= 0 && json.kind_of(&doc, metrics) != 5 {
+        fail_b(&mut b, "metrics must be an object");
+        return b;
+    }
+    if metrics >= 0 {
         let n: i32 = json.count_of(&doc, metrics);
         let mut i: i32 = 0;
         while i < n {
             let name: String = json.key_at(&doc, metrics, i);
             let node: i32 = json.child_at(&doc, metrics, i);
+            let mut known: Vec<String> = Vec.new();
+            known.push(strutil.copy_str("value"));
+            known.push(strutil.copy_str("direction"));
             let vid: i32 = json.object_get(&doc, node, "value");
             let did: i32 = json.object_get(&doc, node, "direction");
             if vid < 0 || json.kind_of(&doc, vid) != 2 {
@@ -185,12 +178,17 @@ pub fn parse_baseline(text: &str, source: &str) -> Baseline {
                 name: name,
                 value: json.as_f64(&doc, vid),
                 direction: direction,
+                extra: json.dump_members(&doc, node, &known),
             });
             i = i + 1;
         }
     }
     let qid: i32 = json.object_get(&doc, doc.root, "quarantine");
-    if qid >= 0 && json.kind_of(&doc, qid) == 4 {
+    if qid >= 0 && json.kind_of(&doc, qid) != 4 {
+        fail_b(&mut b, "quarantine must be a list");
+        return b;
+    }
+    if qid >= 0 {
         let n: i32 = json.count_of(&doc, qid);
         let mut i: i32 = 0;
         while i < n {
@@ -265,6 +263,100 @@ pub fn active_quarantine(b: &Baseline, suite: &str, today_days: i64) -> Vec<Stri
             if exp >= today_days {
                 out.push(strutil.copy_string(&b.quarantine[i].test_id));
             }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn clone_suite(s: &SuiteBase) -> SuiteBase {
+    SuiteBase {
+        name: strutil.copy_string(&s.name),
+        failing_ids: strutil.clone_vec(&s.failing_ids),
+        collected: s.collected,
+        collected_ids: strutil.clone_vec(&s.collected_ids),
+        skipped_ids: strutil.clone_vec(&s.skipped_ids),
+        identity: strutil.copy_string(&s.identity),
+        confirmed_orders: s.confirmed_orders,
+        order_dependent: strutil.clone_vec(&s.order_dependent),
+    }
+}
+
+pub fn clone_metric(m: &MetricBase) -> MetricBase {
+    MetricBase {
+        name: strutil.copy_string(&m.name), value: m.value,
+        direction: strutil.copy_string(&m.direction), extra: strutil.copy_string(&m.extra),
+    }
+}
+
+pub fn clone_quarantine(q: &Quarantine) -> Quarantine {
+    Quarantine {
+        suite: strutil.copy_string(&q.suite), test_id: strutil.copy_string(&q.test_id),
+        reason: strutil.copy_string(&q.reason), expires: strutil.copy_string(&q.expires),
+    }
+}
+
+pub fn clone(b: &Baseline) -> Baseline {
+    let mut out: Baseline = empty();
+    out.updated = strutil.copy_string(&b.updated);
+    let mut i: usize = 0;
+    while i < b.suites.len() { out.suites.push(clone_suite(&b.suites[i])); i = i + 1; }
+    i = 0;
+    while i < b.metrics.len() { out.metrics.push(clone_metric(&b.metrics[i])); i = i + 1; }
+    i = 0;
+    while i < b.quarantine.len() { out.quarantine.push(clone_quarantine(&b.quarantine[i])); i = i + 1; }
+    out
+}
+
+fn stricter_suite(x: &SuiteBase, y: &SuiteBase) -> SuiteBase {
+    let mut out: SuiteBase = clone_suite(x);
+    out.failing_ids = strutil.intersect(&x.failing_ids, &y.failing_ids);
+    out.skipped_ids = strutil.intersect(&x.skipped_ids, &y.skipped_ids);
+    out.order_dependent = strutil.intersect(&x.order_dependent, &y.order_dependent);
+    strutil.push_all(&mut out.collected_ids, &strutil.minus(&y.collected_ids, &x.collected_ids));
+    if y.collected > out.collected { out.collected = y.collected; }
+    if y.confirmed_orders > out.confirmed_orders { out.confirmed_orders = y.confirmed_orders; }
+    if str_eq(y.identity.as_str(), "ids") { out.identity = strutil.copy_str("ids"); }
+    let n: i32 = out.collected_ids.len() as i32;
+    if str_eq(out.identity.as_str(), "ids") && n > out.collected { out.collected = n; }
+    out
+}
+
+// The stricter value of every field, so a branch can tighten the bar but not
+// lower it. A quarantine counts only when both sides have it.
+pub fn stricter(a: &Baseline, b: &Baseline) -> Baseline {
+    let mut out: Baseline = clone(a);
+    let mut i: usize = 0;
+    while i < b.suites.len() {
+        let k: i32 = find_suite(a, b.suites[i].name.as_str());
+        if k < 0 { out.suites.push(clone_suite(&b.suites[i])); }
+        else { out.suites[k as usize] = stricter_suite(&a.suites[k as usize], &b.suites[i]); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < b.metrics.len() {
+        let k: i32 = find_metric(a, b.metrics[i].name.as_str());
+        if k < 0 {
+            out.metrics.push(clone_metric(&b.metrics[i]));
+        } else {
+            let down: bool = str_eq(a.metrics[k as usize].direction.as_str(), "down");
+            let better: bool = if down { b.metrics[i].value < a.metrics[k as usize].value } else { b.metrics[i].value > a.metrics[k as usize].value };
+            if better { out.metrics[k as usize].value = b.metrics[i].value; }
+        }
+        i = i + 1;
+    }
+    out.quarantine = Vec.new();
+    i = 0;
+    while i < a.quarantine.len() {
+        let mut k: usize = 0;
+        while k < b.quarantine.len() {
+            if str_eq(a.quarantine[i].suite.as_str(), b.quarantine[k].suite.as_str()) && str_eq(a.quarantine[i].test_id.as_str(), b.quarantine[k].test_id.as_str()) {
+                let mut q: Quarantine = clone_quarantine(&a.quarantine[i]);
+                if strutil.str_lt(b.quarantine[k].expires.as_str(), q.expires.as_str()) { q = clone_quarantine(&b.quarantine[k]); }
+                out.quarantine.push(q);
+                break;
+            }
+            k = k + 1;
         }
         i = i + 1;
     }

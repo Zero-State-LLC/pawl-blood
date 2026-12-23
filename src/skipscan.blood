@@ -1,49 +1,7 @@
-// Skip-marker scans matching Pawl 0.6.0. `# pragma: no cover` is not a skip.
-// `it.skip(` reports one finding, not both the specific and generic JS labels.
+// Skip-marker scan: Pawl 0.6.0's SKIP_MARKERS. `# pragma: no cover` is not a skip.
 
 mod strutil;
-
-fn is_word(b: u8) -> bool {
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
-}
-
-fn word_at(text: &str, i: usize, needle: &str) -> bool {
-    let t = text.as_bytes();
-    let n = needle.as_bytes();
-    if i + n.len() > t.len() {
-        return false;
-    }
-    let mut k: usize = 0;
-    while k < n.len() {
-        if t[i + k] != n[k] {
-            return false;
-        }
-        k = k + 1;
-    }
-    if i > 0 && is_word(t[i - 1]) {
-        return false;
-    }
-    if i + n.len() < t.len() && is_word(t[i + n.len()]) {
-        return false;
-    }
-    true
-}
-
-fn find_word(text: &str, needle: &str) -> bool {
-    let t = text.as_bytes();
-    let n = needle.as_bytes();
-    if n.len() == 0 || t.len() < n.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    while i + n.len() <= t.len() {
-        if word_at(text, i, needle) {
-            return true;
-        }
-        i = i + 1;
-    }
-    false
-}
+mod tables;
 
 fn contains_at(text: &str, i: usize, needle: &str) -> bool {
     let t = text.as_bytes();
@@ -61,98 +19,8 @@ fn contains_at(text: &str, i: usize, needle: &str) -> bool {
     true
 }
 
-fn find_lit(text: &str, needle: &str) -> i32 {
-    let t = text.as_bytes();
-    let n = needle.as_bytes();
-    if n.len() == 0 {
-        return 0;
-    }
-    if t.len() < n.len() {
-        return 0 - 1;
-    }
-    let mut i: usize = 0;
-    while i + n.len() <= t.len() {
-        if contains_at(text, i, needle) {
-            return i as i32;
-        }
-        i = i + 1;
-    }
-    0 - 1
-}
-
-fn pytest_mark_skip(text: &str) -> bool {
-    find_word(text, "@pytest.mark.skip") || find_word(text, "@pytest.mark.skipif") || find_word(text, "@pytest.mark.xfail")
-}
-
-fn pytest_runtime_skip(text: &str) -> bool {
-    (find_word(text, "pytest.skip") && find_lit(text, "pytest.skip(") >= 0)
-        || (find_word(text, "pytest.xfail") && find_lit(text, "pytest.xfail(") >= 0)
-        || (find_word(text, "pytest.importorskip") && find_lit(text, "pytest.importorskip(") >= 0)
-}
-
-fn pytestmark_assign(text: &str) -> bool {
-    let t = text.as_bytes();
-    let mut i: usize = 0;
-    while i < t.len() {
-        if word_at(text, i, "pytestmark") {
-            let mut j: usize = i + 10;
-            while j < t.len() && (t[j] == 32 || t[j] == 9) {
-                j = j + 1;
-            }
-            if j < t.len() && t[j] == 61 {
-                return true;
-            }
-        }
-        i = i + 1;
-    }
-    false
-}
-
-fn js_named_skip(text: &str) -> bool {
-    find_lit(text, "it.skip(") >= 0 || find_lit(text, "it.only(") >= 0 || find_lit(text, "it.todo(") >= 0 || find_lit(text, "it.failing(") >= 0
-        || find_lit(text, "test.skip(") >= 0 || find_lit(text, "test.only(") >= 0 || find_lit(text, "test.todo(") >= 0 || find_lit(text, "test.failing(") >= 0
-        || find_lit(text, "describe.skip(") >= 0 || find_lit(text, "describe.only(") >= 0 || find_lit(text, "describe.todo(") >= 0 || find_lit(text, "describe.failing(") >= 0
-}
-
-fn js_dot_skip(text: &str) -> bool {
-    find_lit(text, ".skip(") >= 0 || find_lit(text, ".only(") >= 0 || find_lit(text, ".todo(") >= 0
-}
-
-fn js_x_skip(text: &str) -> bool {
-    find_lit(text, "xit(") >= 0 || find_lit(text, "xdescribe(") >= 0 || find_lit(text, "xtest(") >= 0
-        || find_lit(text, "fit(") >= 0 || find_lit(text, "fdescribe(") >= 0
-}
-
-fn noqa_on_line(line: &str) -> bool {
-    let b = line.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        if b[i] == 35 {
-            let mut j: usize = i + 1;
-            while j < b.len() && (b[j] == 32 || b[j] == 9) {
-                j = j + 1;
-            }
-            if word_at(line, j, "noqa") {
-                return true;
-            }
-        }
-        i = i + 1;
-    }
-    false
-}
-
-fn noqa_added(text: &str) -> bool {
-    let lines: Vec<String> = strutil.split_lines(text);
-    let mut i: usize = 0;
-    while i < lines.len() {
-        if noqa_on_line(lines[i].as_str()) {
-            return true;
-        }
-        i = i + 1;
-    }
-    false
-}
-
+// pytest.param(..., marks=pytest.mark.skip) within 800 bytes and before the
+// next pytest.param. Pawl's pattern needs a lookahead, which regex.blood refuses.
 fn param_skip(text: &str) -> bool {
     let t = text.as_bytes();
     let mut i: usize = 0;
@@ -180,59 +48,23 @@ fn param_skip(text: &str) -> bool {
     false
 }
 
-fn push_label(hits: &mut Vec<String>, label: &str) {
-    let mut i: usize = 0;
-    while i < hits.len() {
-        if str_eq(hits[i].as_str(), label) {
-            return;
-        }
-        i = i + 1;
-    }
-    hits.push(strutil.copy_str(label));
-}
-
 pub fn scan_added(text: &str, hits: &mut Vec<String>) {
-    if pytest_mark_skip(text) {
-        push_label(hits, "pytest skip/xfail marker");
+    tables.rule(hits, text, "@pytest\\.mark\\.(skip|skipif|xfail)\\b", "pytest skip/xfail marker");
+    tables.rule(hits, text, "\\bpytest\\.(skip|xfail|importorskip)\\(", "pytest runtime skip");
+    tables.rule(hits, text, "\\bpytestmark\\s*=", "module-level pytest marker");
+    tables.rule(hits, text, "@unittest\\.(skip|skipIf|skipUnless|expectedFailure)\\b", "unittest skip");
+    tables.rule(hits, text, "\\.skipTest\\(", "unittest skipTest");
+    tables.rule(hits, text, "\\b(it|test|describe)\\.(skip|only|todo|failing)\\(", "JS skip/only");
+    // One finding per skip: the specific label replaces the general one.
+    if !strutil.vec_contains(&*hits, "JS skip/only") {
+        tables.rule(hits, text, "\\.(?:skip|only|todo)\\(", "JS .skip/.only/.todo");
     }
-    if pytest_runtime_skip(text) {
-        push_label(hits, "pytest runtime skip");
-    }
-    if pytestmark_assign(text) {
-        push_label(hits, "module-level pytest marker");
-    }
-    if find_lit(text, "@unittest.skip") >= 0 || find_lit(text, "@unittest.skipIf") >= 0
-        || find_lit(text, "@unittest.skipUnless") >= 0 || find_lit(text, "@unittest.expectedFailure") >= 0 {
-        push_label(hits, "unittest skip");
-    }
-    if find_lit(text, ".skipTest(") >= 0 {
-        push_label(hits, "unittest skipTest");
-    }
-    let named: bool = js_named_skip(text);
-    if named {
-        push_label(hits, "JS skip/only");
-    }
-    if js_dot_skip(text) && !named {
-        push_label(hits, "JS .skip/.only/.todo");
-    }
-    if js_x_skip(text) {
-        push_label(hits, "JS skip/focus");
-    }
-    if find_lit(text, "t.Skip(") >= 0 || find_lit(text, "t.SkipNow(") >= 0 || find_lit(text, "t.Skipf(") >= 0 {
-        push_label(hits, "Go t.Skip");
-    }
-    if find_lit(text, "#[ignore") >= 0 {
-        push_label(hits, "Rust #[ignore]");
-    }
-    if param_skip(text) {
-        push_label(hits, "pytest.param skip/xfail mark");
-    }
-    if noqa_added(text) {
-        push_label(hits, "noqa disable comment on a test line");
-    }
-    if strutil.contains(text, "eslint-disable") {
-        push_label(hits, "eslint-disable comment");
-    }
+    tables.rule(hits, text, "\\b(xit|xdescribe|xtest|fit|fdescribe)\\(", "JS skip/focus");
+    tables.rule(hits, text, "\\bt\\.Skip(Now|f)?\\(", "Go t.Skip");
+    tables.rule(hits, text, "#\\[ignore\\b", "Rust #[ignore]");
+    tables.rule(hits, text, "#\\s*noqa\\b", "noqa disable comment on a test line");
+    tables.rule(hits, text, "eslint-disable", "eslint-disable comment");
+    if param_skip(text) { hits.push(strutil.copy_str("pytest.param skip/xfail mark")); }
 }
 
 pub fn join_added(added: &Vec<String>) -> String {

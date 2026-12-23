@@ -110,23 +110,15 @@ fn parse_string_raw(s: &mut JsonSrc) -> String {
             else if e == 98 { out.push(8 as char); }
             else if e == 102 { out.push(12 as char); }
             else if e == 117 {
-                let mut v: i32 = 0;
-                let mut k: i32 = 0;
-                while k < 4 {
-                    if s.pos >= s.len {
-                        fail(s, "bad unicode escape");
-                        return out;
-                    }
-                    let h: u8 = advance(s);
-                    v = v * 16 + hex_val(h);
-                    k = k + 1;
+                let mut v: i32 = read_hex4(s);
+                if v >= 55296 && v < 56320 && s.pos + 1 < s.len && s.bytes[s.pos] == 92 && s.bytes[s.pos + 1] == 117 {
+                    s.pos = s.pos + 2;
+                    let low: i32 = read_hex4(s);
+                    if low < 56320 || low > 57343 { fail(s, "bad surrogate pair"); }
+                    v = 65536 + (v - 55296) * 1024 + (low - 56320);
                 }
-                if v < 128 {
-                    out.push(v as char);
-                } else {
-                    // Keep UTF-8 for common BMP: encode crudely as replacement if needed.
-                    out.push(63 as char);
-                }
+                if !s.ok { return out; }
+                strutil.push_utf8(&mut out, v);
             } else {
                 fail(s, "bad escape");
                 return out;
@@ -135,18 +127,23 @@ fn parse_string_raw(s: &mut JsonSrc) -> String {
             fail(s, "control character in string");
             return out;
         } else {
-            out.push(b as char);
+            strutil.push_byte(&mut out, b);
         }
     }
     fail(s, "unterminated string");
     out
 }
 
-fn hex_val(h: u8) -> i32 {
-    if h >= 48 && h <= 57 { (h - 48) as i32 }
-    else if h >= 97 && h <= 102 { (h - 87) as i32 }
-    else if h >= 65 && h <= 70 { (h - 55) as i32 }
-    else { 0 }
+fn read_hex4(s: &mut JsonSrc) -> i32 {
+    let mut v: i32 = 0;
+    let mut k: i32 = 0;
+    while k < 4 {
+        let d: i32 = strutil.hex_value(advance(s));
+        if d < 0 { fail(s, "bad unicode escape"); return 0; }
+        v = v * 16 + d;
+        k = k + 1;
+    }
+    v
 }
 
 fn parse_number_raw(s: &mut JsonSrc) -> String {
@@ -190,7 +187,7 @@ fn parse_number_raw(s: &mut JsonSrc) -> String {
     let mut out: String = String.new();
     let mut i: usize = start;
     while i < s.pos {
-        out.push(s.bytes[i] as char);
+        strutil.push_byte(&mut out, s.bytes[i]);
         i = i + 1;
     }
     out
@@ -418,15 +415,68 @@ pub fn object_get(doc: &JsonDoc, id: i32, key: &str) -> i32 {
     if kind_of(doc, id) != 5 {
         return 0 - 1;
     }
-    let n: i32 = count_of(doc, id);
-    let mut i: i32 = 0;
-    while i < n {
+    // The last duplicate wins, as in Python's json module.
+    let mut i: i32 = count_of(doc, id);
+    while i > 0 {
+        i = i - 1;
         if str_eq(key_at(doc, id, i).as_str(), key) {
             return child_at(doc, id, i);
         }
-        i = i + 1;
     }
     0 - 1
+}
+
+// Canonical text of a value: sorted keys, no spaces, numbers as written.
+// Equal dumps mean equal values. A missing id is null.
+pub fn dump(doc: &JsonDoc, id: i32) -> String {
+    let kind: i32 = kind_of(doc, id);
+    let mut out: String = String.new();
+    if kind == 1 {
+        out.push_str(if flag_of(doc, id) != 0 { "true" } else { "false" });
+    } else if kind == 2 {
+        out.push_str(text_of(doc, id).as_str());
+    } else if kind == 3 {
+        escape_into(&mut out, text_of(doc, id).as_str());
+    } else if kind == 4 {
+        out.push(91 as char);
+        let mut i: i32 = 0;
+        while i < count_of(doc, id) {
+            if i > 0 { out.push(44 as char); }
+            out.push_str(dump(doc, child_at(doc, id, i)).as_str());
+            i = i + 1;
+        }
+        out.push(93 as char);
+    } else if kind == 5 {
+        let mut none: Vec<String> = Vec.new();
+        out.push(123 as char);
+        out.push_str(dump_members(doc, id, &none).as_str());
+        out.push(125 as char);
+    } else {
+        out.push_str("null");
+    }
+    out
+}
+
+// The members of an object in canonical order, without the keys in `skip`.
+pub fn dump_members(doc: &JsonDoc, id: i32, skip: &Vec<String>) -> String {
+    let mut keys: Vec<String> = Vec.new();
+    let mut i: i32 = 0;
+    while i < count_of(doc, id) {
+        let k: String = key_at(doc, id, i);
+        if !strutil.vec_contains(skip, k.as_str()) && !strutil.vec_contains(&keys, k.as_str()) { keys.push(k); }
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut keys);
+    let mut out: String = String.new();
+    let mut k: usize = 0;
+    while k < keys.len() {
+        if k > 0 { out.push(44 as char); }
+        escape_into(&mut out, keys[k].as_str());
+        out.push(58 as char);
+        out.push_str(dump(doc, object_get(doc, id, keys[k].as_str())).as_str());
+        k = k + 1;
+    }
+    out
 }
 
 pub fn as_i64(doc: &JsonDoc, id: i32) -> i64 {
@@ -470,23 +520,4 @@ pub fn escape_into(out: &mut String, s: &str) {
     out.push(34 as char);
     out.push_str(strutil.json_escape(s).as_str());
     out.push(34 as char);
-}
-
-pub fn debug_dump(doc: &JsonDoc) {
-    println_int(doc.keys.len() as i32);
-    println_int(doc.kids.len() as i32);
-    println_int(doc.start[0]);
-    let mut i: usize = 0;
-    while i < doc.keys.len() {
-        println_str(doc.keys[i].as_str());
-        i = i + 1;
-    }
-    i = 0;
-    while i < doc.start.len() {
-        print_str("start ");
-        println_int(doc.start[i]);
-        print_str("count ");
-        println_int(doc.count[i]);
-        i = i + 1;
-    }
 }

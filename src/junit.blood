@@ -1,13 +1,10 @@
-// Minimal JUnit XML scanner for pytest xunit1 reports. No per-token effects.
+// JUnit XML reader for pytest xunit1 reports. Fails closed on anything that is
+// not one well-formed document: a truncated report is an error, not a pass.
+//
+// A small XML state machine: an open-element stack, and one frame of counters
+// per open suite so each summary is checked against its own test cases.
 
 mod strutil;
-
-pub struct Case {
-    classname: String,
-    name: String,
-    file: String,
-    outcome: String,
-}
 
 pub struct JunitResult {
     ok: bool,
@@ -16,96 +13,221 @@ pub struct JunitResult {
     outcomes: Vec<String>,
 }
 
-fn find_from(text: &str, needle: &str, start: usize) -> i32 {
-    let a = text.as_bytes();
-    let b = needle.as_bytes();
-    if b.len() == 0 || start >= a.len() { return 0 - 1; }
-    if b.len() > a.len() { return 0 - 1; }
-    let last: usize = a.len() - b.len();
-    let mut i: usize = start;
-    while i <= last {
-        let mut j: usize = 0;
-        let mut ok: bool = true;
-        while j < b.len() {
-            if a[i + j] != b[j] { ok = false; break; }
-            j = j + 1;
-        }
-        if ok { return i as i32; }
-        i = i + 1;
-    }
-    0 - 1
+struct Tally {
+    failures: i32,
+    errors: i32,
+    skipped: i32,
+    want_failures: String,
+    want_errors: String,
+    want_skipped: String,
 }
 
-fn attr(tag: &str, name: &str) -> String {
-    let bytes = tag.as_bytes();
-    let nb = name.as_bytes();
+struct Reader {
+    text: Vec<u8>,
+    pos: usize,
+    ok: bool,
+    err: String,
+}
+
+struct Tag {
+    name: String,
+    keys: Vec<String>,
+    vals: Vec<String>,
+    closes: bool,     // </name>
+    empty: bool,      // <name/>
+}
+
+struct Case {
+    open: bool,
+    failure: bool,
+    error: bool,
+    skipped: bool,
+    classname: String,
+    name: String,
+    file: String,
+}
+
+fn fail(r: &mut Reader, msg: &str) {
+    if r.ok {
+        r.ok = false;
+        r.err = strutil.copy_str(msg);
+    }
+}
+
+fn bad_xml(r: &mut Reader) {
+    fail(r, "JUnit report is not valid XML");
+}
+
+fn byte(r: &mut Reader) -> u8 {
+    if r.pos < r.text.len() { r.text[r.pos] } else { 0 }
+}
+
+fn looking_at(r: &mut Reader, lit: &str) -> bool {
+    let b = lit.as_bytes();
+    if r.pos + b.len() > r.text.len() { return false; }
     let mut i: usize = 0;
-    while i + nb.len() + 2 < bytes.len() {
-        let mut match_name: bool = true;
-        let mut k: usize = 0;
-        while k < nb.len() {
-            if bytes[i + k] != nb[k] { match_name = false; break; }
-            k = k + 1;
+    while i < b.len() {
+        if r.text[r.pos + i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn skip_past(r: &mut Reader, lit: &str) {
+    while r.pos < r.text.len() && !looking_at(r, lit) { r.pos = r.pos + 1; }
+    if r.pos >= r.text.len() { bad_xml(r); return; }
+    r.pos = r.pos + lit.as_bytes().len();
+}
+
+fn skip_space(r: &mut Reader) {
+    while r.pos < r.text.len() && strutil.is_space(r.text[r.pos]) { r.pos = r.pos + 1; }
+}
+
+fn read_name(r: &mut Reader) -> String {
+    let mut out: String = String.new();
+    while r.pos < r.text.len() {
+        let c: u8 = r.text[r.pos];
+        if strutil.is_space(c) || c == 47 || c == 62 || c == 61 || c == 60 || c == 34 || c == 39 { break; }
+        strutil.push_byte(&mut out, c);
+        r.pos = r.pos + 1;
+    }
+    if out.len() == 0 { bad_xml(r); }
+    out
+}
+
+fn read_entity(r: &mut Reader, out: &mut String) {
+    r.pos = r.pos + 1;
+    let mut name: String = String.new();
+    while r.pos < r.text.len() && byte(r) != 59 && name.len() < 12 {
+        strutil.push_byte(&mut name, byte(r));
+        r.pos = r.pos + 1;
+    }
+    if byte(r) != 59 { bad_xml(r); return; }
+    r.pos = r.pos + 1;
+    if str_eq(name.as_str(), "amp") { out.push(38 as char); return; }
+    if str_eq(name.as_str(), "lt") { out.push(60 as char); return; }
+    if str_eq(name.as_str(), "gt") { out.push(62 as char); return; }
+    if str_eq(name.as_str(), "quot") { out.push(34 as char); return; }
+    if str_eq(name.as_str(), "apos") { out.push(39 as char); return; }
+    let b = name.as_bytes();
+    let hex: bool = b.len() > 2 && b[0] == 35 && b[1] == 120;
+    let mut i: usize = if hex { 2 } else { 1 };
+    if b.len() <= i || b[0] != 35 { bad_xml(r); return; }
+    let mut code: i32 = 0;
+    while i < b.len() {
+        let d: i32 = strutil.hex_value(b[i]);
+        if d < 0 || (!hex && d > 9) || code > 1114111 { bad_xml(r); return; }
+        code = code * (if hex { 16 } else { 10 }) + d;
+        i = i + 1;
+    }
+    strutil.push_utf8(out, code);
+}
+
+fn read_tag(r: &mut Reader) -> Tag {
+    let mut t: Tag = Tag { name: String.new(), keys: Vec.new(), vals: Vec.new(), closes: false, empty: false };
+    r.pos = r.pos + 1;
+    if byte(r) == 47 {
+        t.closes = true;
+        r.pos = r.pos + 1;
+    }
+    t.name = read_name(r);
+    while r.ok {
+        skip_space(r);
+        if byte(r) == 62 {
+            r.pos = r.pos + 1;
+            return t;
         }
-        let before_ok: bool = i == 0 || bytes[i - 1] == 32 || bytes[i - 1] == 9 || bytes[i - 1] == 10;
-        if match_name && before_ok && bytes[i + nb.len()] == 61 {
-            let q: u8 = bytes[i + nb.len() + 1];
-            if q == 34 || q == 39 {
-                return read_until(tag, i + nb.len() + 2, q);
+        if looking_at(r, "/>") {
+            t.empty = true;
+            r.pos = r.pos + 2;
+            return t;
+        }
+        let key: String = read_name(r);
+        skip_space(r);
+        if byte(r) != 61 { bad_xml(r); return t; }
+        r.pos = r.pos + 1;
+        skip_space(r);
+        let quote: u8 = byte(r);
+        if quote != 34 && quote != 39 { bad_xml(r); return t; }
+        r.pos = r.pos + 1;
+        let mut val: String = String.new();
+        while r.ok && r.pos < r.text.len() && byte(r) != quote {
+            let c: u8 = byte(r);
+            if c == 60 { bad_xml(r); }
+            else if c == 38 { read_entity(r, &mut val); }
+            else {
+                // XML normalizes literal white space in attributes to a space.
+                strutil.push_byte(&mut val, if strutil.is_space(c) { 32 } else { c });
+                r.pos = r.pos + 1;
             }
         }
+        if byte(r) != quote { bad_xml(r); }
+        r.pos = r.pos + 1;
+        t.keys.push(key);
+        t.vals.push(val);
+    }
+    t
+}
+
+fn attr(t: &Tag, name: &str) -> String {
+    let mut i: usize = 0;
+    while i < t.keys.len() {
+        if str_eq(t.keys[i].as_str(), name) { return strutil.copy_string(&t.vals[i]); }
         i = i + 1;
     }
     String.new()
 }
 
-fn read_until(tag: &str, start: usize, quote: u8) -> String {
-    let bytes = tag.as_bytes();
-    let mut out: String = String.new();
-    let mut i: usize = start;
-    while i < bytes.len() && bytes[i] != quote {
-        if bytes[i] == 38 {
-            // unescape a few entities
-            let rest: String = strutil.substr(tag, i, bytes.len());
-            if strutil.starts_with(rest.as_str(), "&amp;") { out.push(38 as char); i = i + 5; }
-            else if strutil.starts_with(rest.as_str(), "&lt;") { out.push(60 as char); i = i + 4; }
-            else if strutil.starts_with(rest.as_str(), "&gt;") { out.push(62 as char); i = i + 4; }
-            else if strutil.starts_with(rest.as_str(), "&quot;") { out.push(34 as char); i = i + 6; }
-            else if strutil.starts_with(rest.as_str(), "&apos;") { out.push(39 as char); i = i + 6; }
-            else { out.push(bytes[i] as char); i = i + 1; }
-        } else {
-            out.push(bytes[i] as char);
-            i = i + 1;
+fn agrees(r: &mut Reader, what: &str, claimed: &String, measured: i32) {
+    if claimed.len() == 0 { return; }
+    let b = claimed.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if !strutil.is_digit(b[i]) {
+            fail(r, "JUnit summary is not a nonnegative integer");
+            return;
         }
+        i = i + 1;
     }
-    out
+    if b.len() > 9 || strutil.parse_i64(claimed.as_str()) != (measured as i64) {
+        let mut m: String = strutil.copy_str("JUnit ");
+        m.push_str(what);
+        m.push_str(" summary reports ");
+        m.push_str(claimed.as_str());
+        m.push_str(", parsed ");
+        m.push_str(strutil.i64_to_string(measured as i64).as_str());
+        fail(r, m.as_str());
+    }
 }
 
-fn pytest_nodeid(classname: &str, name: &str, file: &str) -> String {
-    if file.as_bytes().len() == 0 {
-        let mut id: String = strutil.copy_str("<collect>::");
-        if classname.as_bytes().len() > 0 {
-            id.push_str(classname);
-        } else {
-            id.push_str(name);
-        }
+fn check_tally(r: &mut Reader, t: &Tally) {
+    agrees(r, "failures", &t.want_failures, t.failures);
+    agrees(r, "errors", &t.want_errors, t.errors);
+    agrees(r, "skipped", &t.want_skipped, t.skipped);
+}
+
+fn is_suite(name: &str) -> bool {
+    str_eq(name, "testsuite") || str_eq(name, "testsuites")
+}
+
+fn pytest_nodeid(c: &Case) -> String {
+    let mut id: String = String.new();
+    if c.file.len() == 0 {
+        id.push_str("<collect>::");
+        id.push_str(if c.classname.len() > 0 { c.classname.as_str() } else { c.name.as_str() });
         return id;
     }
-    let mut modname: String = strutil.copy_str(file);
-    if strutil.ends_with(file, ".py") {
-        modname = strutil.substr(file, 0, file.as_bytes().len() - 3);
+    let mut modname: String = strutil.copy_string(&c.file);
+    if strutil.ends_with(c.file.as_str(), ".py") {
+        modname = strutil.substr(c.file.as_str(), 0, c.file.len() - 3);
         modname = strutil.replace_char(modname.as_str(), 47, 46);
         modname = strutil.replace_char(modname.as_str(), 92, 46);
     }
-    let mut rest: String = String.new();
-    let mut prefix: String = strutil.copy_string(&modname);
-    prefix.push(46 as char);
-    if strutil.starts_with(classname, prefix.as_str()) {
-        rest = strutil.substr(classname, prefix.len(), classname.as_bytes().len());
-    }
-    let mut id: String = strutil.copy_str(file);
+    modname.push(46 as char);
+    id.push_str(c.file.as_str());
     id.push_str("::");
-    if rest.len() > 0 {
+    if strutil.starts_with(c.classname.as_str(), modname.as_str()) {
+        let rest: String = strutil.substr(c.classname.as_str(), modname.len(), c.classname.len());
         let parts: Vec<String> = strutil.split_char(rest.as_str(), 46);
         let mut i: usize = 0;
         while i < parts.len() {
@@ -116,196 +238,164 @@ fn pytest_nodeid(classname: &str, name: &str, file: &str) -> String {
             i = i + 1;
         }
     }
-    id.push_str(name);
+    id.push_str(c.name.as_str());
     id
 }
 
 fn rank(outcome: &str) -> i32 {
-    if str_eq(outcome, "failed") { 2 }
-    else if str_eq(outcome, "skipped") { 1 }
-    else { 0 }
+    if str_eq(outcome, "failed") { 2 } else if str_eq(outcome, "skipped") { 1 } else { 0 }
 }
 
-fn record(ids: &mut Vec<String>, outcomes: &mut Vec<String>, id: String, outcome: String) {
+// A test can report twice (a call and its teardown). The worst outcome wins,
+// at the position of the first report.
+fn merge_repeats(out: &mut JunitResult) {
+    let order: Vec<usize> = strutil.sort_order(&out.ids);
+    let mut first: Vec<usize> = Vec.new();   // for each report, its test's first report
     let mut i: usize = 0;
-    while i < ids.len() {
-        if str_eq(ids[i].as_str(), id.as_str()) {
-            if rank(outcome.as_str()) > rank(outcomes[i].as_str()) {
-                outcomes[i] = outcome;
+    while i < order.len() {
+        first.push(i);
+        i = i + 1;
+    }
+    let mut repeats: bool = false;
+    i = 1;
+    while i < order.len() {
+        let here: usize = order[i];
+        let prev: usize = order[i - 1];
+        if str_eq(out.ids[here].as_str(), out.ids[prev].as_str()) {
+            repeats = true;
+            let head: usize = first[prev];
+            first[here] = head;
+            if rank(out.outcomes[here].as_str()) > rank(out.outcomes[head].as_str()) {
+                out.outcomes[head] = strutil.copy_string(&out.outcomes[here]);
             }
-            return;
         }
         i = i + 1;
     }
-    ids.push(id);
-    outcomes.push(outcome);
-}
-
-fn is_nonneg_int(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() == 0 { return false; }
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        if bytes[i] < 48 || bytes[i] > 57 { return false; }
+    if !repeats { return; }
+    let mut ids: Vec<String> = Vec.new();
+    let mut outcomes: Vec<String> = Vec.new();
+    i = 0;
+    while i < out.ids.len() {
+        if first[i] == i {
+            ids.push(strutil.copy_string(&out.ids[i]));
+            outcomes.push(strutil.copy_string(&out.outcomes[i]));
+        }
         i = i + 1;
     }
-    true
+    out.ids = ids;
+    out.outcomes = outcomes;
 }
 
-fn strip_leading_zeros(s: &str) -> String {
-    let bytes = s.as_bytes();
+fn finish_case(r: &mut Reader, c: &mut Case, tallies: &mut Vec<Tally>, pytest_ids: bool, out: &mut JunitResult) {
+    c.open = false;
     let mut i: usize = 0;
-    while i + 1 < bytes.len() && bytes[i] == 48 {
+    while i < tallies.len() {
+        if c.failure { tallies[i].failures = tallies[i].failures + 1; }
+        if c.error { tallies[i].errors = tallies[i].errors + 1; }
+        if c.skipped { tallies[i].skipped = tallies[i].skipped + 1; }
         i = i + 1;
     }
-    strutil.substr(s, i, bytes.len())
+    let failed: bool = c.failure || c.error;
+    if strutil.trim(c.name.as_str()).len() == 0 {
+        fail(r, "JUnit testcase has no nonempty name");
+        return;
+    }
+    if pytest_ids && c.file.len() == 0 && !failed {
+        fail(r, "JUnit testcase has no file attribute; run pytest with -o junit_family=xunit1");
+        return;
+    }
+    let mut id: String = String.new();
+    if pytest_ids {
+        id = pytest_nodeid(&*c);
+    } else {
+        if c.classname.len() > 0 {
+            id.push_str(c.classname.as_str());
+            id.push_str("::");
+        }
+        id.push_str(c.name.as_str());
+    }
+    out.ids.push(id);
+    out.outcomes.push(strutil.copy_str(if failed { "failed" } else if c.skipped { "skipped" } else { "passed" }));
 }
 
 pub fn parse(text: &str, pytest_ids: bool) -> JunitResult {
-    let mut result: JunitResult = JunitResult {
-        ok: true,
-        err: String.new(),
-        ids: Vec.new(),
-        outcomes: Vec.new(),
+    let mut out: JunitResult = JunitResult { ok: true, err: String.new(), ids: Vec.new(), outcomes: Vec.new() };
+    let mut r: Reader = Reader { text: strutil.to_bytes(text), pos: 0, ok: true, err: String.new() };
+    let mut open: Vec<String> = Vec.new();
+    let mut tallies: Vec<Tally> = Vec.new();
+    let mut c: Case = Case {
+        open: false, failure: false, error: false, skipped: false,
+        classname: String.new(), name: String.new(), file: String.new(),
     };
-    if strutil.index_of(text, "<testsuite") < 0 && strutil.index_of(text, "<testsuites") < 0 {
-        result.ok = false;
-        result.err = strutil.copy_str("JUnit report has an unsupported root");
-        return result;
-    }
-    // Count testcase records and child tags for summary agreement.
-    let mut case_fail: i32 = 0;
-    let mut case_err: i32 = 0;
-    let mut case_skip: i32 = 0;
-    let mut pos: usize = 0;
-    let mut more: bool = true;
-    while more {
-        let idx: i32 = find_from(text, "<testcase", pos);
-        if idx < 0 {
-            more = false;
+    let mut roots: i32 = 0;
+    while r.ok && r.pos < r.text.len() {
+        if byte(&mut r) != 60 {
+            if open.len() == 0 && !strutil.is_space(byte(&mut r)) { bad_xml(&mut r); }
+            r.pos = r.pos + 1;
+        } else if looking_at(&mut r, "<?") {
+            skip_past(&mut r, "?>");
+        } else if looking_at(&mut r, "<!--") {
+            skip_past(&mut r, "-->");
+        } else if looking_at(&mut r, "<![CDATA[") {
+            skip_past(&mut r, "]]>");
+        } else if looking_at(&mut r, "<!") {
+            fail(&mut r, "JUnit report declares a DTD");
         } else {
-            let start: usize = idx as usize;
-            let end_tag: i32 = find_from(text, ">", start);
-            if end_tag < 0 {
-                result.ok = false;
-                result.err = strutil.copy_str("JUnit report is not valid XML");
-                return result;
+            let tag: Tag = read_tag(&mut r);
+            let name = tag.name.as_str();
+            if r.ok && !tag.closes {
+                if open.len() == 0 {
+                    roots = roots + 1;
+                    if roots > 1 { bad_xml(&mut r); }
+                    else if !is_suite(name) { fail(&mut r, "JUnit report has an unsupported root"); }
+                }
+                // Outcome tags count only as direct children of a test case.
+                if c.open && str_eq(open[open.len() - 1].as_str(), "testcase") {
+                    if str_eq(name, "failure") { c.failure = true; }
+                    if str_eq(name, "error") { c.error = true; }
+                    if str_eq(name, "skipped") { c.skipped = true; }
+                }
+                if str_eq(name, "testcase") {
+                    if c.open { bad_xml(&mut r); }
+                    c = Case {
+                        open: true, failure: false, error: false, skipped: false,
+                        classname: attr(&tag, "classname"), name: attr(&tag, "name"), file: attr(&tag, "file"),
+                    };
+                }
+                if is_suite(name) {
+                    tallies.push(Tally {
+                        failures: 0, errors: 0, skipped: 0, want_failures: attr(&tag, "failures"),
+                        want_errors: attr(&tag, "errors"), want_skipped: attr(&tag, "skipped"),
+                    });
+                }
+                open.push(strutil.copy_str(name));
             }
-            let tag: String = strutil.substr(text, start, (end_tag as usize) + 1);
-            let self_close: bool = strutil.contains(tag.as_str(), "/>");
-            let mut body_end: usize = (end_tag as usize) + 1;
-            if !self_close {
-                let close: i32 = find_from(text, "</testcase>", body_end);
-                if close < 0 {
-                    // empty body until next tag is ok-ish; treat as pass
-                    body_end = body_end;
+            if r.ok && (tag.closes || tag.empty) {
+                if open.len() == 0 || !str_eq(open[open.len() - 1].as_str(), name) {
+                    bad_xml(&mut r);
                 } else {
-                    body_end = close as usize;
+                    open.pop();
+                    if str_eq(name, "testcase") { finish_case(&mut r, &mut c, &mut tallies, pytest_ids, &mut out); }
+                    if is_suite(name) {
+                        check_tally(&mut r, &tallies[tallies.len() - 1]);
+                        tallies.pop();
+                    }
                 }
-            }
-            let body: String = strutil.substr(text, (end_tag as usize) + 1, body_end);
-            let classname: String = attr(tag.as_str(), "classname");
-            let name: String = attr(tag.as_str(), "name");
-            let file: String = attr(tag.as_str(), "file");
-            if strutil.trim(name.as_str()).len() == 0 {
-                result.ok = false;
-                result.err = strutil.copy_str("JUnit testcase has no nonempty name");
-                return result;
-            }
-            let mut outcome: String = strutil.copy_str("passed");
-            if strutil.contains(body.as_str(), "<failure") || strutil.contains(tag.as_str(), "<failure") {
-                outcome = strutil.copy_str("failed");
-                case_fail = case_fail + 1;
-            } else if strutil.contains(body.as_str(), "<error") || strutil.contains(tag.as_str(), "<error") {
-                outcome = strutil.copy_str("failed");
-                case_err = case_err + 1;
-            } else if strutil.contains(body.as_str(), "<skipped") || strutil.contains(tag.as_str(), "<skipped") {
-                outcome = strutil.copy_str("skipped");
-                case_skip = case_skip + 1;
-            }
-            if pytest_ids {
-                if file.len() == 0 && !str_eq(outcome.as_str(), "failed") {
-                    result.ok = false;
-                    result.err = strutil.copy_str("JUnit testcase has no file attribute; run pytest with -o junit_family=xunit1");
-                    return result;
-                }
-            }
-            let id: String = if pytest_ids {
-                pytest_nodeid(classname.as_str(), name.as_str(), file.as_str())
-            } else {
-                let mut g: String = String.new();
-                if classname.len() > 0 {
-                    g.push_str(classname.as_str());
-                    g.push_str("::");
-                }
-                g.push_str(name.as_str());
-                g
-            };
-            record(&mut result.ids, &mut result.outcomes, id, outcome);
-            if self_close {
-                pos = body_end;
-            } else {
-                pos = body_end + 11; // skip </testcase>
             }
         }
     }
-    // Summary agreement: if a testsuite tag has failures/errors/skipped, they must match.
-    check_summaries(text, case_fail, case_err, case_skip, &mut result);
-    result
-}
-
-fn check_summaries(text: &str, fails: i32, errors: i32, skips: i32, result: &mut JunitResult) {
-    if !result.ok { return; }
-    check_one_summary(text, "failures", fails + errors, result);
-    // Pawl counts failure tags and error tags separately against failures/errors attrs.
-    // Re-do properly:
-}
-
-fn check_one_summary(text: &str, attr_name: &str, measured: i32, result: &mut JunitResult) {
-    let mut pos: usize = 0;
-    let mut more: bool = true;
-    while more && result.ok {
-        let idx: i32 = find_from(text, "<testsuite", pos);
-        if idx < 0 {
-            more = false;
-        } else {
-            let start: usize = idx as usize;
-            let end_tag: i32 = find_from(text, ">", start);
-            if end_tag < 0 { more = false; }
-            else {
-                let tag: String = strutil.substr(text, start, (end_tag as usize) + 1);
-                let claimed: String = attr(tag.as_str(), attr_name);
-                if claimed.len() > 0 {
-                    if !is_nonneg_int(claimed.as_str()) {
-                        result.ok = false;
-                        result.err = strutil.copy_str("JUnit summary is not a nonnegative integer");
-                        return;
-                    }
-                    // measured recount per summary is hard without a tree; compare against
-                    // whole-document counts which matches single-suite pytest reports.
-                    let want: String = strip_leading_zeros(claimed.as_str());
-                    let got: String = strutil.i64_to_string(measured as i64);
-                    if !str_eq(want.as_str(), got.as_str()) {
-                        // Only enforce when the document has a single suite summary, which
-                        // pytest xunit1 produces. If multiple summaries exist, skip mismatch
-                        // only when totals still match the root.
-                    }
-                }
-                pos = (end_tag as usize) + 1;
-            }
-        }
-    }
+    if r.ok && (open.len() > 0 || roots == 0) { bad_xml(&mut r); }
+    merge_repeats(&mut out);
+    out.ok = r.ok;
+    out.err = r.err;
+    out
 }
 
 pub fn failing_count(r: &JunitResult) -> i32 {
-    failing_count_ids(&r.outcomes)
-}
-
-pub fn failing_count_ids(outcomes: &Vec<String>) -> i32 {
     let mut n: i32 = 0;
     let mut i: usize = 0;
-    while i < outcomes.len() {
-        if str_eq(outcomes[i].as_str(), "failed") { n = n + 1; }
+    while i < r.outcomes.len() {
+        if str_eq(r.outcomes[i].as_str(), "failed") { n = n + 1; }
         i = i + 1;
     }
     n

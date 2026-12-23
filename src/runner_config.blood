@@ -1,0 +1,69 @@
+// Did a change touch the test-runner settings of a shared config file?
+// A file this module cannot read counts as changed: the guard then asks a human.
+
+mod strutil;
+mod json;
+mod toml_lite;
+
+fn members(doc: &json.JsonDoc, obj: i32, keys: &str) -> String {
+    let names: Vec<String> = strutil.split_char(keys, 32);
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < names.len() {
+        out.push_str(json.dump(doc, json.object_get(doc, obj, names[i].as_str())).as_str());
+        out.push(10 as char);
+        i = i + 1;
+    }
+    out
+}
+
+// The [tool:pytest] and [coverage:*] sections of an INI file.
+fn ini_sections(text: &str) -> String {
+    let lines: Vec<String> = strutil.split_lines(text);
+    let mut out: String = String.new();
+    let mut inside: bool = false;
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let t: String = strutil.trim(lines[i].as_str());
+        if strutil.starts_with(lines[i].as_str(), "[") {
+            inside = strutil.starts_with(t.as_str(), "[tool:pytest]") || strutil.starts_with(t.as_str(), "[coverage:");
+        }
+        if inside && t.len() > 0 && !strutil.starts_with(t.as_str(), "#") && !strutil.starts_with(t.as_str(), ";") {
+            out.push_str(t.as_str());
+            out.push(10 as char);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn view(name: &str, text: &str, out: &mut String) -> bool {
+    if str_eq(name, "setup.cfg") {
+        *out = ini_sections(text);
+        return true;
+    }
+    if str_eq(name, "package.json") {
+        let doc: json.JsonDoc = json.parse(text);
+        if !doc.ok { return false; }
+        *out = members(&doc, doc.root, "jest vitest");
+        out.push_str(members(&doc, json.object_get(&doc, doc.root, "scripts"), "test").as_str());
+        return true;
+    }
+    let td: toml_lite.TomlDoc = toml_lite.parse(text);
+    if !td.ok { return false; }
+    if str_eq(name, "Cargo.toml") {
+        *out = members(&td.json, td.json.root, "test lib bin");
+    } else {
+        *out = members(&td.json, json.object_get(&td.json, td.json.root, "tool"), "pytest coverage pawl");
+    }
+    true
+}
+
+pub fn changed(path: &str, base_text: &str, head_text: &str) -> bool {
+    let name: String = strutil.basename(path);
+    if !strutil.vec_contains(&strutil.split_char("pyproject.toml setup.cfg package.json Cargo.toml", 32), name.as_str()) { return false; }
+    let mut a: String = String.new();
+    let mut b: String = String.new();
+    if !view(name.as_str(), base_text, &mut a) || !view(name.as_str(), head_text, &mut b) { return true; }
+    !str_eq(a.as_str(), b.as_str())
+}

@@ -2,13 +2,18 @@
 
 Blood port of [Pawl](https://github.com/Zero-State-LLC/pawl) 0.6.0 (`beff5e371a` / `v0.6.0`): a test-suite ratchet (`check`), tamper guard (`guard`, including `--replay`), and baseline writer (`update`).
 
-v0.2 implements:
+v0.3 implements:
 
-- Pawl 0.6.0 hardening: `guard.approvers` and `guard.refuse_pr_author`, CI refusal of `--approved` and `--bootstrap`, workflow lint of `.github/workflows/pawl.yml`, expanded default protected paths, per-finding fix strings, and the new skip signals (`# noqa`, `eslint-disable`, `pytest.param` marks). `# pragma: no cover` is not a skip.
-- `pawl-blood guard --replay`: temporary `git worktree` at the merge base, base tests against candidate code, cleanup on every exit path
-- `pawl-blood update`: regenerate `pawl.baseline.json`, refuse loosening unless `--loosen --reason "..."`, refuse `--loosen` in CI, append a structured `LOOSENED` debt-log entry
+- `check`, including `--trusted-ref`: the config and baseline come from the merge base, and a branch baseline can only tighten them. A base with no `pawl.toml` is an error, not a fallback to the branch
+- `guard`, including `--replay`: every Pawl 0.6.0 rule, with the contract registry and contract moves
+- `update`: refuses loosening unless `--loosen --reason "..."`, and refuses `--loosen` in CI
+- Metrics with `count-lines`, `count-regex:`, `regex:`, and `json:` extracts, `ok_exit_codes`, and `tolerance`
 
-Protected globs, skip markers, and fix strings live in data tables (`src/config.blood`, `src/tables.blood`, `src/skipscan.blood`).
+Anything it cannot read or does not support is an error (exit 2): an unknown option, a wrong config type, a regex feature outside the supported set, a truncated report.
+
+Not ported: adapters other than pytest, isolation re-runs, `init`, `report`, `hook`, `escalate`, `quarantine`, `mutate`, `contracts`, and `update --orders`. JSON reports omit `isolation`, `scorecard`, and `next_steps`.
+
+The state machines behind the gate are listed in [docs/STATE_MACHINES.md](docs/STATE_MACHINES.md).
 
 ## Toolchain pins
 
@@ -53,6 +58,7 @@ Unit tests use `panic()`, not `assert!` (`assert!` is a no-op in this Blood revi
 
 ```bash
 ./build/pawl-blood check --json
+./build/pawl-blood check --ci --trusted-ref origin/main
 ./build/pawl-blood guard --base main --replay --json
 ./build/pawl-blood update
 ./build/pawl-blood update --loosen --reason "why"
@@ -64,7 +70,7 @@ Exit codes match Pawl: 0 pass, 1 regression/tampering, 2 fail closed, 3 prefligh
 
 ```
 src/           Blood sources (effects, FFI runner, parsers, check, guard, replay, update)
-vendor/        vendored Blood stdlib modules (string, args, sort)
+docs/          state machines
 scripts/       build, unit tests, mutation harness
-tests/diff/    differential harness against Pawl 0.6.0
+tests/diff/    differential harness against Pawl 0.6.0 (gate_cases.sh: trust boundary)
 ```

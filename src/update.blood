@@ -34,66 +34,15 @@ fn empty_delta() -> Delta {
     }
 }
 
-fn clone_ids(v: &Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
-    let mut i: usize = 0;
-    while i < v.len() {
-        out.push(strutil.copy_string(&v[i]));
-        i = i + 1;
-    }
-    out
-}
-
-fn failing_of(run: &adapters_pytest.SuiteRun) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
-    let mut i: usize = 0;
-    while i < run.ids.len() {
-        if str_eq(run.outcomes[i].as_str(), "failed") {
-            out.push(strutil.copy_string(&run.ids[i]));
-        }
-        i = i + 1;
-    }
-    strutil.sort_strings(&mut out);
-    out
-}
-
-fn skipped_of(run: &adapters_pytest.SuiteRun) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
-    let mut i: usize = 0;
-    while i < run.ids.len() {
-        if str_eq(run.outcomes[i].as_str(), "skipped") {
-            out.push(strutil.copy_string(&run.ids[i]));
-        }
-        i = i + 1;
-    }
-    strutil.sort_strings(&mut out);
-    out
-}
-
 fn xor_ids(a: &Vec<String>, b: &Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
-    let mut i: usize = 0;
-    while i < a.len() {
-        if !strutil.vec_contains(b, a[i].as_str()) {
-            out.push(strutil.copy_string(&a[i]));
-        }
-        i = i + 1;
-    }
-    i = 0;
-    while i < b.len() {
-        if !strutil.vec_contains(a, b[i].as_str()) {
-            if !strutil.vec_contains(&out, b[i].as_str()) {
-                out.push(strutil.copy_string(&b[i]));
-            }
-        }
-        i = i + 1;
-    }
+    let mut out: Vec<String> = strutil.minus(a, b);
+    strutil.push_all(&mut out, &strutil.minus(b, a));
     strutil.sort_strings(&mut out);
     out
 }
 
 fn short_ids(ids: &Vec<String>) -> String {
-    let mut sorted: Vec<String> = clone_ids(ids);
+    let mut sorted: Vec<String> = strutil.clone_vec(ids);
     strutil.sort_strings(&mut sorted);
     let mut out: String = String.new();
     let mut n: usize = sorted.len();
@@ -120,19 +69,9 @@ fn default_orders(suite: &config.SuiteCfg) -> i32 {
     if str_eq(suite.adapter.as_str(), "pytest") { 2 } else { 1 }
 }
 
-fn order_label(index: i32) -> String {
-    if index == 0 { strutil.copy_str("default") }
-    else if index == 1 { strutil.copy_str("reverse") }
-    else {
-        let mut s: String = strutil.copy_str("random:");
-        s.push_str(strutil.i64_to_string(index as i64).as_str());
-        s
-    }
-}
-
 fn emit_str_list(out: &mut String, ids: &Vec<String>) {
     out.push(91 as char);
-    let mut sorted: Vec<String> = clone_ids(ids);
+    let mut sorted: Vec<String> = strutil.clone_vec(ids);
     strutil.sort_strings(&mut sorted);
     let mut i: usize = 0;
     while i < sorted.len() {
@@ -159,16 +98,7 @@ pub fn dumps_baseline(b: &baseline.Baseline) -> String {
     while i < names.len() {
         if i > 0 { out.push_str(",\n"); }
         let idx: i32 = baseline.find_suite(b, names[i].as_str());
-        let s: baseline.SuiteBase = baseline.SuiteBase {
-            name: strutil.copy_string(&b.suites[idx as usize].name),
-            failing_ids: clone_ids(&b.suites[idx as usize].failing_ids),
-            collected: b.suites[idx as usize].collected,
-            collected_ids: clone_ids(&b.suites[idx as usize].collected_ids),
-            skipped_ids: clone_ids(&b.suites[idx as usize].skipped_ids),
-            identity: strutil.copy_string(&b.suites[idx as usize].identity),
-            confirmed_orders: b.suites[idx as usize].confirmed_orders,
-            order_dependent: clone_ids(&b.suites[idx as usize].order_dependent),
-        };
+        let s: baseline.SuiteBase = baseline.clone_suite(&b.suites[idx as usize]);
         out.push_str("    ");
         json.escape_into(&mut out, s.name.as_str());
         out.push_str(": {\n      \"failures\": ");
@@ -211,6 +141,10 @@ pub fn dumps_baseline(b: &baseline.Baseline) -> String {
         out.push_str(strutil.f64_to_g(b.metrics[idx as usize].value).as_str());
         out.push_str(", \"direction\": ");
         json.escape_into(&mut out, b.metrics[idx as usize].direction.as_str());
+        if b.metrics[idx as usize].extra.len() > 0 {
+            out.push_str(", ");
+            out.push_str(b.metrics[idx as usize].extra.as_str());
+        }
         out.push(125 as char);
         i = i + 1;
     }
@@ -234,22 +168,8 @@ pub fn dumps_baseline(b: &baseline.Baseline) -> String {
 }
 
 fn classify_suite(name: &str, prev: &baseline.SuiteBase, cur: &baseline.SuiteBase, delta: &mut Delta) {
-    let mut added: Vec<String> = Vec.new();
-    let mut i: usize = 0;
-    while i < cur.failing_ids.len() {
-        if !strutil.vec_contains(&prev.failing_ids, cur.failing_ids[i].as_str()) {
-            added.push(strutil.copy_string(&cur.failing_ids[i]));
-        }
-        i = i + 1;
-    }
-    let mut fixed: Vec<String> = Vec.new();
-    i = 0;
-    while i < prev.failing_ids.len() {
-        if !strutil.vec_contains(&cur.failing_ids, prev.failing_ids[i].as_str()) {
-            fixed.push(strutil.copy_string(&prev.failing_ids[i]));
-        }
-        i = i + 1;
-    }
+    let added: Vec<String> = strutil.minus(&cur.failing_ids, &prev.failing_ids);
+    let fixed: Vec<String> = strutil.minus(&prev.failing_ids, &cur.failing_ids);
     if added.len() > 0 {
         let mut m: String = strutil.copy_str(name);
         m.push_str(": newly failing: ");
@@ -278,29 +198,14 @@ fn classify_suite(name: &str, prev: &baseline.SuiteBase, cur: &baseline.SuiteBas
         delta.tightened.push(m);
     }
     if str_eq(prev.identity.as_str(), "ids") && str_eq(cur.identity.as_str(), "ids") {
-        let mut removed: Vec<String> = Vec.new();
-        i = 0;
-        while i < prev.collected_ids.len() {
-            if !strutil.vec_contains(&cur.collected_ids, prev.collected_ids[i].as_str()) {
-                removed.push(strutil.copy_string(&prev.collected_ids[i]));
-            }
-            i = i + 1;
-        }
+        let removed: Vec<String> = strutil.minus(&prev.collected_ids, &cur.collected_ids);
         if removed.len() > 0 {
             let mut m: String = strutil.copy_str(name);
             m.push_str(": tests removed: ");
             m.push_str(short_ids(&removed).as_str());
             delta.loosened.push(m);
         }
-        let mut skipped: Vec<String> = Vec.new();
-        i = 0;
-        while i < cur.skipped_ids.len() {
-            if strutil.vec_contains(&prev.collected_ids, cur.skipped_ids[i].as_str())
-                && !strutil.vec_contains(&prev.skipped_ids, cur.skipped_ids[i].as_str()) {
-                skipped.push(strutil.copy_string(&cur.skipped_ids[i]));
-            }
-            i = i + 1;
-        }
+        let skipped: Vec<String> = strutil.minus(&strutil.intersect(&cur.skipped_ids, &prev.collected_ids), &prev.skipped_ids);
         if skipped.len() > 0 {
             let mut m: String = strutil.copy_str(name);
             m.push_str(": newly skipped: ");
@@ -329,16 +234,7 @@ pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_
             if has_old {
                 let idx: i32 = baseline.find_suite(old, cfg.suites[si].name.as_str());
                 if idx >= 0 {
-                    new_out.suites.push(baseline.SuiteBase {
-                        name: strutil.copy_string(&old.suites[idx as usize].name),
-                        failing_ids: clone_ids(&old.suites[idx as usize].failing_ids),
-                        collected: old.suites[idx as usize].collected,
-                        collected_ids: clone_ids(&old.suites[idx as usize].collected_ids),
-                        skipped_ids: clone_ids(&old.suites[idx as usize].skipped_ids),
-                        identity: strutil.copy_string(&old.suites[idx as usize].identity),
-                        confirmed_orders: old.suites[idx as usize].confirmed_orders,
-                        order_dependent: clone_ids(&old.suites[idx as usize].order_dependent),
-                    });
+                    new_out.suites.push(baseline.clone_suite(&old.suites[idx as usize]));
                 }
             }
             si = si + 1;
@@ -353,18 +249,18 @@ pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_
         while oi < orders {
             let run: adapters_pytest.SuiteRun = adapters_pytest.run_pytest(
                 &cfg.suites[si].command, cfg.root.as_str(), cfg.suites[si].cwd.as_str(),
-                cfg.suites[si].timeout, order_label(oi).as_str()
+                cfg.suites[si].timeout, adapters_pytest.order_label(oi).as_str()
             );
             if !run.ok {
                 new_out.ok = false;
                 new_out.err = strutil.copy_string(&run.err);
                 return delta;
             }
-            let fail_now: Vec<String> = failing_of(&run);
+            let fail_now: Vec<String> = adapters_pytest.ids_with(&run, "failed");
             if oi == 0 {
-                first_ids = clone_ids(&run.ids);
-                first_outcomes = clone_ids(&run.outcomes);
-                main_fail = clone_ids(&fail_now);
+                first_ids = strutil.clone_vec(&run.ids);
+                first_outcomes = strutil.clone_vec(&run.outcomes);
+                main_fail = strutil.clone_vec(&fail_now);
             } else {
                 let x: Vec<String> = xor_ids(&main_fail, &fail_now);
                 let mut k: usize = 0;
@@ -382,11 +278,11 @@ pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_
             delta.od_suites.push(strutil.copy_string(&cfg.suites[si].name));
             delta.od_ids.push(short_ids(&od));
         }
-        let mut collected_ids: Vec<String> = clone_ids(&first_ids);
+        let mut collected_ids: Vec<String> = strutil.clone_vec(&first_ids);
         strutil.sort_strings(&mut collected_ids);
         let first_run: adapters_pytest.SuiteRun = adapters_pytest.SuiteRun {
-            ids: clone_ids(&first_ids),
-            outcomes: clone_ids(&first_outcomes),
+            ids: strutil.clone_vec(&first_ids),
+            outcomes: strutil.clone_vec(&first_outcomes),
             exit_code: 0,
             order: strutil.copy_str("default"),
             ok: true,
@@ -394,10 +290,10 @@ pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_
         };
         let sb: baseline.SuiteBase = baseline.SuiteBase {
             name: strutil.copy_string(&cfg.suites[si].name),
-            failing_ids: failing_of(&first_run),
+            failing_ids: adapters_pytest.ids_with(&first_run, "failed"),
             collected: first_ids.len() as i32,
             collected_ids: collected_ids,
-            skipped_ids: skipped_of(&first_run),
+            skipped_ids: adapters_pytest.ids_with(&first_run, "skipped"),
             identity: strutil.copy_string(&cfg.suites[si].identity),
             confirmed_orders: orders,
             order_dependent: od,
@@ -425,31 +321,25 @@ pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_
             if has_old {
                 let idx: i32 = baseline.find_metric(old, cfg.metrics[si].name.as_str());
                 if idx >= 0 {
-                    new_out.metrics.push(baseline.MetricBase {
-                        name: strutil.copy_string(&old.metrics[idx as usize].name),
-                        value: old.metrics[idx as usize].value,
-                        direction: strutil.copy_string(&old.metrics[idx as usize].direction),
-                    });
+                    new_out.metrics.push(baseline.clone_metric(&old.metrics[idx as usize]));
                 }
             }
             si = si + 1;
             continue;
         }
-        let mut cwd: String = strutil.copy_string(&cfg.root);
-        if !str_eq(cfg.metrics[si].cwd.as_str(), ".") {
-            cwd = strutil.join_slash(cfg.root.as_str(), cfg.metrics[si].cwd.as_str());
-        }
-        let value: f64 = metrics.measure(&cfg.metrics[si].command, cwd.as_str(), cfg.metrics[si].timeout, cfg.metrics[si].extract.as_str(), cfg.metrics[si].name.as_str());
-        if value < 0.0 {
+        let got: metrics.Reading = metrics.measure(&cfg.metrics[si], cfg.root.as_str());
+        if !got.ok {
             new_out.ok = false;
-            new_out.err = strutil.copy_str("metric command failed");
+            new_out.err = strutil.copy_string(&got.err);
             return delta;
         }
+        let value: f64 = got.value;
         if !has_old || baseline.find_metric(old, cfg.metrics[si].name.as_str()) < 0 {
             new_out.metrics.push(baseline.MetricBase {
                 name: strutil.copy_string(&cfg.metrics[si].name),
                 value: value,
                 direction: strutil.copy_string(&cfg.metrics[si].direction),
+ extra: String.new(),
             });
             let mut m: String = strutil.copy_string(&cfg.metrics[si].name);
             m.push_str(": recorded ");
@@ -463,6 +353,7 @@ pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_
                     name: strutil.copy_string(&cfg.metrics[si].name),
                     value: value,
                     direction: strutil.copy_string(&cfg.metrics[si].direction),
+ extra: String.new(),
                 });
                 let mut m: String = strutil.copy_string(&cfg.metrics[si].name);
                 m.push_str(": direction changed");
@@ -470,16 +361,13 @@ pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_
             } else {
                 let change: i32 = metrics.metric_delta(cfg.metrics[si].direction.as_str(), value, before, cfg.metrics[si].tolerance);
                 if change == 0 {
-                    new_out.metrics.push(baseline.MetricBase {
-                        name: strutil.copy_string(&old.metrics[idx as usize].name),
-                        value: old.metrics[idx as usize].value,
-                        direction: strutil.copy_string(&old.metrics[idx as usize].direction),
-                    });
+                    new_out.metrics.push(baseline.clone_metric(&old.metrics[idx as usize]));
                 } else {
                     new_out.metrics.push(baseline.MetricBase {
                         name: strutil.copy_string(&cfg.metrics[si].name),
                         value: value,
                         direction: strutil.copy_string(&cfg.metrics[si].direction),
+ extra: String.new(),
                     });
                     let mut m: String = strutil.copy_string(&cfg.metrics[si].name);
                     m.push_str(": ");
@@ -527,12 +415,7 @@ pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_
         while i < old.quarantine.len() {
             let exp: i64 = sys.iso_to_days(old.quarantine[i].expires.as_str());
             if exp >= today_days {
-                new_out.quarantine.push(baseline.Quarantine {
-                    suite: strutil.copy_string(&old.quarantine[i].suite),
-                    test_id: strutil.copy_string(&old.quarantine[i].test_id),
-                    reason: strutil.copy_string(&old.quarantine[i].reason),
-                    expires: strutil.copy_string(&old.quarantine[i].expires),
-                });
+                new_out.quarantine.push(baseline.clone_quarantine(&old.quarantine[i]));
             } else {
                 let mut m: String = strutil.copy_str("quarantine expired and removed: ");
                 m.push_str(old.quarantine[i].test_id.as_str());
@@ -593,22 +476,18 @@ pub fn append_debt_log(path: &str, title: &str, delta: &Delta, reason: &str) -> 
     perform effects.Fs.write(path, existing.as_str())
 }
 
+pub fn failed(code: i32, msg: &str) -> UpdateResult {
+    UpdateResult { status: strutil.copy_str("error"), exit_code: code, error: strutil.copy_str(msg), message: String.new(), delta: empty_delta() }
+}
+
 pub fn run_update(cfg: &config.Config, loosen: bool, reason: &str, allow_od: bool, ci_flag: bool, today_days: i64) -> UpdateResult / {effects.Fs, effects.Proc, effects.Clock, effects.Env} {
-    let mut result: UpdateResult = UpdateResult {
-        status: strutil.copy_str("error"),
-        exit_code: 2,
-        error: String.new(),
-        message: String.new(),
-        delta: empty_delta(),
-    };
+    let mut result: UpdateResult = failed(2, "");
     if loosen && (ci_flag || trust.in_ci()) {
         result.error = strutil.copy_str("CI_BYPASS: --loosen is refused in CI. A human records a loosening with 'pawl update --loosen --reason \"why\"' outside CI.");
         return result;
     }
     let mut bl_path: String = strutil.join_slash(cfg.root.as_str(), cfg.baseline.as_str());
-    let mut old: baseline.Baseline = baseline.Baseline {
-        ok: true, err: String.new(), suites: Vec.new(), metrics: Vec.new(), quarantine: Vec.new(), updated: String.new(),
-    };
+    let mut old: baseline.Baseline = baseline.empty();
     let mut has_old: bool = false;
     if perform effects.Fs.exists(bl_path.as_str()) {
         let mut text: String = String.new();
@@ -625,9 +504,7 @@ pub fn run_update(cfg: &config.Config, loosen: bool, reason: &str, allow_od: boo
             return result;
         }
     }
-    let mut newb: baseline.Baseline = baseline.Baseline {
-        ok: true, err: String.new(), suites: Vec.new(), metrics: Vec.new(), quarantine: Vec.new(), updated: String.new(),
-    };
+    let mut newb: baseline.Baseline = baseline.empty();
     let ci: bool = ci_flag || trust.in_ci();
     let delta: Delta = compute(cfg, &old, has_old, &mut newb, today_days, ci);
     if !newb.ok {
@@ -635,10 +512,10 @@ pub fn run_update(cfg: &config.Config, loosen: bool, reason: &str, allow_od: boo
         return result;
     }
     result.delta = Delta {
-        tightened: clone_ids(&delta.tightened),
-        loosened: clone_ids(&delta.loosened),
-        od_suites: clone_ids(&delta.od_suites),
-        od_ids: clone_ids(&delta.od_ids),
+        tightened: strutil.clone_vec(&delta.tightened),
+        loosened: strutil.clone_vec(&delta.loosened),
+        od_suites: strutil.clone_vec(&delta.od_suites),
+        od_ids: strutil.clone_vec(&delta.od_ids),
     };
     if delta.od_suites.len() > 0 && has_old && !allow_od {
         result.status = strutil.copy_str("refused");
@@ -664,7 +541,10 @@ pub fn run_update(cfg: &config.Config, loosen: bool, reason: &str, allow_od: boo
         return result;
     }
     let mut debt_path: String = strutil.join_slash(cfg.root.as_str(), cfg.debt_log.as_str());
-    append_debt_log(debt_path.as_str(), "update", &delta, reason);
+    if !append_debt_log(debt_path.as_str(), "update", &delta, reason) {
+        result.error = strutil.copy_str("wrote the baseline but could not write the debt log");
+        return result;
+    }
     result.status = strutil.copy_str("written");
     result.exit_code = 0;
     result.message = strutil.copy_str("wrote baseline; logged in debt log");

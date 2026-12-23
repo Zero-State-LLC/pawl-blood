@@ -2,7 +2,8 @@ mod strutil;
 mod json;
 mod check;
 mod guard;
-mod sys;
+mod trust;
+mod update;
 mod effects;
 
 fn emit_ids(out: &mut String, ids: &Vec<String>) {
@@ -18,21 +19,78 @@ fn emit_ids(out: &mut String, ids: &Vec<String>) {
     out.push(93 as char);
 }
 
-pub fn check_json(r: &check.CheckReport) -> String / {effects.Clock} {
+pub fn version() -> String { strutil.copy_str("0.3.0") }
+
+// The fields every document starts with.
+fn header(kind: &str, status: &str, exit_code: i32) -> String / {effects.Clock} {
     let mut now: String = String.new();
     perform effects.Clock.now_iso(&mut now);
-    let mut out: String = String.new();
-    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.2.0\",\n  \"kind\": \"check\",\n");
-    out.push_str("  \"status\": ");
-    json.escape_into(&mut out, r.status.as_str());
+    let mut out: String = strutil.copy_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\"");
+    member(&mut out, "version", version().as_str());
+    member(&mut out, "kind", kind);
+    member(&mut out, "status", status);
     out.push_str(",\n  \"exit_code\": ");
-    out.push_str(strutil.i64_to_string(r.exit_code as i64).as_str());
-    out.push_str(",\n  \"generated_at\": ");
-    json.escape_into(&mut out, now.as_str());
-    out.push_str(",\n  \"config_source\": ");
-    json.escape_into(&mut out, r.config_source.as_str());
-    out.push_str(",\n  \"error\": ");
-    json.escape_into(&mut out, r.error.as_str());
+    out.push_str(strutil.i64_to_string(exit_code as i64).as_str());
+    member(&mut out, "generated_at", now.as_str());
+    out
+}
+
+fn member(out: &mut String, key: &str, value: &str) {
+    out.push_str(",\n  ");
+    json.escape_into(out, key);
+    out.push_str(": ");
+    json.escape_into(out, value);
+}
+
+fn string_list(out: &mut String, key: &str, items: &Vec<String>) {
+    out.push_str(",\n  ");
+    json.escape_into(out, key);
+    out.push_str(": [");
+    let mut i: usize = 0;
+    while i < items.len() {
+        if i > 0 { out.push_str(", "); }
+        json.escape_into(out, items[i].as_str());
+        i = i + 1;
+    }
+    out.push(93 as char);
+}
+
+// `approval` and `approval_provenance`, with Pawl's fields. Null when absent.
+fn approval_members(out: &mut String, a: &trust.Approval) {
+    if !a.ok {
+        out.push_str(",\n  \"approval\": null,\n  \"approval_provenance\": null");
+        return;
+    }
+    let mut same: String = String.new();
+    pair(&mut same, "source", a.source.as_str());
+    pair(&mut same, "label", a.label.as_str());
+    pair(&mut same, "sha", a.sha.as_str());
+    out.push_str(",\n  \"approval\": {");
+    out.push_str(same.as_str());
+    pair(&mut same, "actor", a.actor.as_str());
+    pair(&mut same, "actor_type", a.actor_type.as_str());
+    pair(&mut same, "event", a.event.as_str());
+    pair(&mut same, "action", if str_eq(a.source.as_str(), "label") { "labeled" } else { "" });
+    pair(&mut same, "run_id", a.run_id.as_str());
+    out.push_str("},\n  \"approval_provenance\": {");
+    out.push_str(same.as_str());
+    out.push_str(", \"pr\": ");
+    out.push_str(if a.pr.len() > 0 { a.pr.as_str() } else { "null" });
+    out.push(125 as char);
+}
+
+fn pair(out: &mut String, key: &str, value: &str) {
+    if out.len() > 0 { out.push_str(", "); }
+    json.escape_into(out, key);
+    out.push_str(": ");
+    json.escape_into(out, value);
+}
+
+pub fn check_json(r: &check.CheckReport, a: &trust.Approval) -> String / {effects.Clock} {
+    let mut out: String = header("check", r.status.as_str(), r.exit_code);
+    member(&mut out, "config_source", r.config_source.as_str());
+    member(&mut out, "error", r.error.as_str());
+    approval_members(&mut out, a);
     out.push_str(",\n  \"problems\": [\n");
     let mut i: usize = 0;
     while i < r.problems.len() {
@@ -50,14 +108,9 @@ pub fn check_json(r: &check.CheckReport) -> String / {effects.Clock} {
         out.push(125 as char);
         i = i + 1;
     }
-    out.push_str("\n  ],\n  \"notes\": [");
-    i = 0;
-    while i < r.notes.len() {
-        if i > 0 { out.push_str(", "); }
-        json.escape_into(&mut out, r.notes[i].as_str());
-        i = i + 1;
-    }
-    out.push_str("],\n  \"suites\": [");
+    out.push_str("\n  ]");
+    string_list(&mut out, "notes", &r.notes);
+    out.push_str(",\n  \"suites\": [");
     i = 0;
     while i < r.suite_names.len() {
         if i > 0 { out.push_str(", "); }
@@ -94,30 +147,15 @@ pub fn check_json(r: &check.CheckReport) -> String / {effects.Clock} {
 }
 
 pub fn guard_json(r: &guard.GuardReport) -> String / {effects.Clock} {
-    let mut now: String = String.new();
-    perform effects.Clock.now_iso(&mut now);
-    let mut out: String = String.new();
-    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.2.0\",\n  \"kind\": \"guard\",\n");
-    out.push_str("  \"status\": ");
-    json.escape_into(&mut out, r.status.as_str());
-    out.push_str(",\n  \"exit_code\": ");
-    out.push_str(strutil.i64_to_string(r.exit_code as i64).as_str());
-    out.push_str(",\n  \"generated_at\": ");
-    json.escape_into(&mut out, now.as_str());
-    out.push_str(",\n  \"base\": ");
-    json.escape_into(&mut out, r.base.as_str());
+    let mut out: String = header("guard", r.status.as_str(), r.exit_code);
+    member(&mut out, "base", r.base.as_str());
     out.push_str(",\n  \"approved\": ");
-    if r.approved { out.push_str("true"); } else { out.push_str("false"); }
-    out.push_str(",\n  \"error\": ");
-    json.escape_into(&mut out, r.error.as_str());
-    out.push_str(",\n  \"notes\": [");
-    let mut n: usize = 0;
-    while n < r.notes.len() {
-        if n > 0 { out.push_str(", "); }
-        json.escape_into(&mut out, r.notes[n].as_str());
-        n = n + 1;
-    }
-    out.push_str("],\n  \"findings\": [\n");
+    out.push_str(if r.approved { "true" } else { "false" });
+    member(&mut out, "config_source", r.config_source.as_str());
+    member(&mut out, "error", r.error.as_str());
+    approval_members(&mut out, &r.approval);
+    string_list(&mut out, "notes", &r.notes);
+    out.push_str(",\n  \"findings\": [\n");
     let mut i: usize = 0;
     while i < r.findings.len() {
         if i > 0 { out.push_str(",\n"); }
@@ -140,23 +178,39 @@ pub fn guard_json(r: &guard.GuardReport) -> String / {effects.Clock} {
     out
 }
 
-pub fn update_json(status: &str, code: i32, error: &str, message: &str) -> String / {effects.Clock} {
-    let mut now: String = String.new();
-    perform effects.Clock.now_iso(&mut now);
-    let mut out: String = String.new();
-    out.push_str("{\n  \"schema_version\": 1,\n  \"tool\": \"pawl-blood\",\n  \"version\": \"0.2.0\",\n  \"kind\": \"update\",\n");
-    out.push_str("  \"status\": ");
-    json.escape_into(&mut out, status);
-    out.push_str(",\n  \"exit_code\": ");
-    out.push_str(strutil.i64_to_string(code as i64).as_str());
-    out.push_str(",\n  \"generated_at\": ");
-    json.escape_into(&mut out, now.as_str());
-    out.push_str(",\n  \"error\": ");
-    json.escape_into(&mut out, error);
-    out.push_str(",\n  \"message\": ");
-    json.escape_into(&mut out, message);
+pub fn update_json(r: &update.UpdateResult) -> String / {effects.Clock} {
+    let mut out: String = header("update", r.status.as_str(), r.exit_code);
+    member(&mut out, "error", r.error.as_str());
+    member(&mut out, "message", r.message.as_str());
+    string_list(&mut out, "loosened", &r.delta.loosened);
+    string_list(&mut out, "tightened", &r.delta.tightened);
     out.push_str("\n}\n");
     out
+}
+
+pub fn update_text(r: &update.UpdateResult) -> String {
+    let mut out: String = String.new();
+    let mut i: usize = 0;
+    while i < r.delta.loosened.len() {
+        out.push_str(strutil.cat("  LOOSEN   ", r.delta.loosened[i].as_str(), "\n").as_str());
+        i = i + 1;
+    }
+    i = 0;
+    while i < r.delta.tightened.len() {
+        out.push_str(strutil.cat("  tighten  ", r.delta.tightened[i].as_str(), "\n").as_str());
+        i = i + 1;
+    }
+    if r.error.len() > 0 { out.push_str(strutil.cat("error: ", r.error.as_str(), "\n").as_str()); }
+    if r.message.len() > 0 { out.push_str(strutil.cat(r.message.as_str(), "\n", "").as_str()); }
+    out
+}
+
+fn notes_text(out: &mut String, notes: &Vec<String>) {
+    let mut i: usize = 0;
+    while i < notes.len() {
+        out.push_str(strutil.cat("- Note: ", notes[i].as_str(), "\n").as_str());
+        i = i + 1;
+    }
 }
 
 pub fn check_text(r: &check.CheckReport) -> String {
@@ -180,6 +234,7 @@ pub fn check_text(r: &check.CheckReport) -> String {
         out.push(10 as char);
         i = i + 1;
     }
+    notes_text(&mut out, &r.notes);
     out
 }
 
@@ -210,33 +265,7 @@ pub fn guard_text(r: &guard.GuardReport) -> String {
         out.push(10 as char);
         i = i + 1;
     }
+    notes_text(&mut out, &r.notes);
     out
 }
 
-pub fn problem_codes(r: &check.CheckReport) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
-    let mut i: usize = 0;
-    while i < r.problems.len() {
-        if !strutil.vec_contains(&out, r.problems[i].code.as_str()) {
-            out.push(strutil.copy_string(&r.problems[i].code));
-        }
-        i = i + 1;
-    }
-    strutil.sort_strings(&mut out);
-    out
-}
-
-pub fn finding_codes(r: &guard.GuardReport) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
-    let mut i: usize = 0;
-    while i < r.findings.len() {
-        if str_eq(r.findings[i].severity.as_str(), "block") {
-            if !strutil.vec_contains(&out, r.findings[i].rule.as_str()) {
-                out.push(strutil.copy_string(&r.findings[i].rule));
-            }
-        }
-        i = i + 1;
-    }
-    strutil.sort_strings(&mut out);
-    out
-}

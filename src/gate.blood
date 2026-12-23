@@ -1,0 +1,165 @@
+// Which config and baseline does this run trust? One answer for check and guard.
+//
+// Port of pawl/trust.py `resolve`. The states, in order:
+//   no ref               -> LOCAL     head config, head baseline
+//   approved             -> APPROVED  check: head pair; guard: base config
+//   base has no config   -> refused (exit 2), or BOOTSTRAP: head pair
+//   otherwise            -> TRUSTED   base config, stricter of both baselines
+// There is no silent fallback from TRUSTED to the head config.
+
+mod strutil;
+mod config;
+mod baseline;
+mod baseline_diff;
+mod gitutil;
+mod trust;
+mod effects;
+
+pub struct Gate {
+    ok: bool,
+    err: String,
+    cfg: config.Config,
+    base: baseline.Baseline,
+    notes: Vec<String>,
+    approval: trust.Approval,
+}
+
+fn refuse(g: &mut Gate, msg: &str) {
+    if g.ok {
+        g.ok = false;
+        g.err = strutil.copy_str(msg);
+    }
+}
+
+fn read_baseline(g: &mut Gate, text: &str, source: &str) -> baseline.Baseline {
+    let b: baseline.Baseline = baseline.parse_baseline(text, source);
+    if !b.ok { refuse(g, b.err.as_str()); }
+    b
+}
+
+fn check_quarantine(g: &mut Gate, b: &baseline.Baseline, max_days: i32, today: i64, source: &str) {
+    let err: String = baseline.quarantine_ok(b, max_days, today, source);
+    if err.len() > 0 { refuse(g, err.as_str()); }
+}
+
+pub fn resolve(root: &str, base_ref: &str, approved_flag: bool, bootstrap: bool, need_baseline: bool, today: i64) -> Gate / {effects.Fs, effects.Git, effects.Env} {
+    let mut g: Gate = Gate {
+        ok: true, err: String.new(),
+        cfg: config.parse_config("", root, "pawl.toml"),
+        base: baseline.empty(),
+        notes: Vec.new(),
+        approval: trust.no_approval(""),
+    };
+    let mut head_text: String = String.new();
+    if perform effects.Fs.read(strutil.join_slash(root, "pawl.toml").as_str(), &mut head_text) != 0 {
+        refuse(&mut g, "no pawl.toml; run 'pawl init'");
+        return g;
+    }
+    let head: config.Config = config.parse_config(head_text.as_str(), root, "pawl.toml");
+    if !head.ok {
+        refuse(&mut g, head.err.as_str());
+        return g;
+    }
+    let mut head_bl_text: String = String.new();
+    let bl_path: String = strutil.join_slash(root, head.baseline.as_str());
+    let has_head_bl: bool = perform effects.Fs.read(bl_path.as_str(), &mut head_bl_text) == 0;
+    let mut head_bl: baseline.Baseline = baseline.empty();
+    if has_head_bl {
+        head_bl = read_baseline(&mut g, head_bl_text.as_str(), head.baseline.as_str());
+        if !g.ok { return g; }
+    }
+
+    let mut use_head: bool = base_ref.as_bytes().len() == 0;
+    let mut has_base_cfg: bool = false;
+    let mut mb: String = String.new();
+    let mut pre: String = String.new();
+    if !use_head {
+        if !gitutil.merge_base(root, base_ref, &mut mb) || !gitutil.prefix(root, &mut pre) {
+            refuse(&mut g, strutil.cat("cannot resolve ref ", base_ref, "").as_str());
+            return g;
+        }
+        let where_: String = strutil.cat(pre.as_str(), "pawl.toml", "");
+        let source: String = strutil.cat(base_ref, ":", where_.as_str());
+        let mut base_text: String = String.new();
+        has_base_cfg = gitutil.show(root, mb.as_str(), where_.as_str(), &mut base_text);
+        if has_base_cfg {
+            g.cfg = config.parse_config(base_text.as_str(), root, source.as_str());
+            if !g.cfg.ok {
+                let why: String = strutil.copy_string(&g.cfg.err);
+                refuse(&mut g, why.as_str());
+                return g;
+            }
+        }
+        // The approval policy comes from the base config, so a branch cannot
+        // choose its own. Without one, only the default label counts.
+        if approved_flag {
+            g.approval = trust.flag_approval(root);
+        } else if has_base_cfg {
+            g.approval = trust.label_approval(root, g.cfg.approval_label.as_str(), &g.cfg.approvers, g.cfg.refuse_pr_author);
+        } else {
+            let nobody: Vec<String> = Vec.new();
+            g.approval = trust.label_approval(root, config.default_label().as_str(), &nobody, false);
+        }
+        if g.approval.note.len() > 0 { g.notes.push(strutil.copy_string(&g.approval.note)); }
+        if g.approval.ok {
+            let names: config.Config = config.clone_config(if has_base_cfg { &g.cfg } else { &head });
+            if baseline_diff.loosening_lacks_reason(root, mb.as_str(), pre.as_str(), names.baseline.as_str(), names.debt_log.as_str()) {
+                g.approval = trust.no_approval("");
+                g.notes.push(strutil.copy_str("approval rejected: this change loosens the ratchet and the debt log has no LOOSENED entry with a Reason. Run 'pawl update --loosen --reason \"why\"', then have a listed approver apply the pawl-approved label to this commit."));
+            }
+        }
+        if g.approval.ok {
+            let what: String = trust.describe(&g.approval);
+            if !need_baseline && has_base_cfg {
+                // The guard keeps the base rules: its findings are the record
+                // of what the human approved.
+                g.notes.push(strutil.cat(what.as_str(), ": gate definition from ", base_ref));
+                return g;
+            }
+            g.notes.push(strutil.cat(what.as_str(), ": using the head config and baseline", ""));
+            use_head = true;
+        } else if !has_base_cfg {
+            if !bootstrap {
+                let mut m: String = strutil.cat(base_ref, " has no ", where_.as_str());
+                m.push_str(" at the merge base, so there is no trusted gate definition. If this change adds Pawl, a human approves it with the 'pawl-approved' label (or --approved), or pass --bootstrap. Otherwise check the ref and --root.");
+                refuse(&mut g, m.as_str());
+                return g;
+            }
+            g.notes.push(strutil.cat("bootstrap: no pawl.toml on ", base_ref, "; using the head config"));
+            use_head = true;
+        }
+    }
+
+    if use_head {
+        g.cfg = head;
+        if need_baseline && !has_head_bl {
+            refuse(&mut g, "no baseline; run 'pawl init' or 'pawl update'");
+            return g;
+        }
+        let days: i32 = g.cfg.quarantine_max_days;
+        if has_head_bl { check_quarantine(&mut g, &head_bl, days, today, "head baseline"); }
+        g.base = head_bl;
+        return g;
+    }
+    g.notes.push(strutil.cat("gate definition from ", base_ref, ""));
+    if !need_baseline { return g; }
+    let bl_where: String = strutil.cat(pre.as_str(), g.cfg.baseline.as_str(), "");
+    let mut bl_text: String = String.new();
+    if !gitutil.show(root, mb.as_str(), bl_where.as_str(), &mut bl_text) {
+        refuse(&mut g, strutil.cat(base_ref, " has a pawl.toml but no ", bl_where.as_str()).as_str());
+        return g;
+    }
+    let base_bl: baseline.Baseline = read_baseline(&mut g, bl_text.as_str(), strutil.cat(base_ref, ":", bl_where.as_str()).as_str());
+    if !g.ok { return g; }
+    let days: i32 = g.cfg.quarantine_max_days;
+    if has_head_bl {
+        check_quarantine(&mut g, &head_bl, days, today, "head baseline");
+        g.base = baseline.stricter(&base_bl, &head_bl);
+    } else {
+        g.notes.push(strutil.copy_str("head baseline missing"));
+        g.base = base_bl;
+    }
+    let trusted: baseline.Baseline = baseline.clone(&g.base);
+    check_quarantine(&mut g, &trusted, days, today, base_ref);
+    g
+}

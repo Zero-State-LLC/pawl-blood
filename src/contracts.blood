@@ -1,125 +1,276 @@
+// Normative contracts: spec files, registered files, and docstrings that carry
+// the "pawl: contract" marker. Port of pawl/contracts.py.
+
 mod strutil;
 mod glob;
 mod sha256;
 mod json;
+mod pyscan;
+
+pub fn registry_name() -> String { strutil.copy_str("pawl.contracts.json") }
+
+// One changed file.
+pub struct Change {
+    path: String,
+    rel: String,       // relative to the Pawl root, "" when outside it
+    status: String,
+    has_base: bool,
+    base_text: String,
+    has_head: bool,
+    head_text: String,
+}
+
+pub struct Docs {
+    names: Vec<String>,
+    hashes: Vec<String>,
+}
+
+pub struct Registry {
+    ok: bool,
+    err: String,
+    present: bool,
+    files: Vec<String>,
+    hashes: Vec<String>,
+}
+
+// Parallel lists: files[i] moved to targets[i]. `intact` is false when the new
+// path is not protected. Docstring moves use doc_from/doc_name/doc_to.
+pub struct Moves {
+    files: Vec<String>,
+    targets: Vec<String>,
+    intact: Vec<bool>,
+    doc_from: Vec<String>,
+    doc_name: Vec<String>,
+    doc_to: Vec<String>,
+}
 
 pub fn is_contract_doc(doc: &str) -> bool {
     let lines: Vec<String> = strutil.split_lines(doc);
     let mut i: usize = 0;
     while i < lines.len() {
-        let t: String = strutil.trim(lines[i].as_str());
-        if strutil.starts_with(t.as_str(), "pawl: contract") {
-            return true;
-        }
+        if strutil.starts_with(strutil.trim(lines[i].as_str()).as_str(), "pawl: contract") { return true; }
         i = i + 1;
     }
     false
 }
 
-fn normalize_doc(doc: &str) -> String {
+fn docstring_hash(doc: &str) -> String {
     let lines: Vec<String> = strutil.split_lines(doc);
     let mut out: String = String.new();
     let mut i: usize = 0;
     while i < lines.len() {
         if i > 0 { out.push(10 as char); }
-        // rstrip
-        let bytes = lines[i].as_bytes();
-        let mut end: usize = bytes.len();
-        while end > 0 && (bytes[end - 1] == 32 || bytes[end - 1] == 9) {
-            end = end - 1;
+        // Trim the right side only: keep the indent by trimming "x" + line.
+        let kept: String = strutil.trim(strutil.cat("x", lines[i].as_str(), "").as_str());
+        out.push_str(strutil.substr(kept.as_str(), 1, kept.len()).as_str());
+        i = i + 1;
+    }
+    sha256.hex_digest(out.as_str())
+}
+
+pub fn contract_docstrings(source: &str) -> Docs {
+    let mut out: Docs = Docs { names: Vec.new(), hashes: Vec.new() };
+    // Scanning is only worth it when the marker can be there.
+    if !strutil.contains(source, "pawl: contract") { return out; }
+    let m: pyscan.Module = pyscan.scan(source);
+    if m.has_doc && is_contract_doc(m.doc.as_str()) {
+        out.names.push(strutil.copy_str("<module>"));
+        out.hashes.push(docstring_hash(m.doc.as_str()));
+    }
+    let mut i: usize = 0;
+    while i < m.defs.len() {
+        if m.defs[i].direct && m.defs[i].has_doc && is_contract_doc(m.defs[i].doc.as_str()) {
+            out.names.push(strutil.copy_string(&m.defs[i].qualname));
+            out.hashes.push(docstring_hash(m.defs[i].doc.as_str()));
         }
-        out.push_str(strutil.substr(lines[i].as_str(), 0, end).as_str());
         i = i + 1;
     }
     out
 }
 
-pub fn docstring_hash(doc: &str) -> String {
-    sha256.hex_digest(normalize_doc(doc).as_str())
+// The hash for a name; the last definition wins, as in Pawl's mapping.
+fn hash_of(d: &Docs, name: &str) -> String {
+    let mut i: usize = d.names.len();
+    while i > 0 {
+        i = i - 1;
+        if str_eq(d.names[i].as_str(), name) { return strutil.copy_string(&d.hashes[i]); }
+    }
+    String.new()
 }
 
-// Extract marked docstrings: qualname -> hash. Best-effort scanner, not a full AST.
-pub fn contract_docstrings(source: &str, names: &mut Vec<String>, hashes: &mut Vec<String>) {
-    let lines: Vec<String> = strutil.split_lines(source);
-    // module docstring
+// Newlines are normalized: Pawl reads text with universal newlines.
+fn file_hash(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out: String = String.new();
     let mut i: usize = 0;
-    while i < lines.len() && strutil.trim(lines[i].as_str()).len() == 0 {
+    while i < b.len() {
+        if b[i] == 13 {
+            out.push(10 as char);
+            if i + 1 < b.len() && b[i + 1] == 10 { i = i + 1; }
+        } else {
+            strutil.push_byte(&mut out, b[i]);
+        }
         i = i + 1;
     }
-    if i < lines.len() {
-        let t: String = strutil.trim(lines[i].as_str());
-        if strutil.starts_with(t.as_str(), "\"\"\"") || strutil.starts_with(t.as_str(), "'''") {
-            let doc: String = read_docstring(&lines, &mut i);
-            if is_contract_doc(doc.as_str()) {
-                names.push(strutil.copy_str("<module>"));
-                hashes.push(docstring_hash(doc.as_str()));
-            }
-        }
+    sha256.hex_digest(out.as_str())
+}
+
+pub fn parse_registry(present: bool, text: &str) -> Registry {
+    let mut r: Registry = Registry { ok: true, err: String.new(), present: present, files: Vec.new(), hashes: Vec.new() };
+    if !present { return r; }
+    let doc: json.JsonDoc = json.parse(text);
+    let version: i32 = if doc.ok { json.object_get(&doc, doc.root, "pawl_contracts") } else { 0 - 1 };
+    let files: i32 = if doc.ok { json.object_get(&doc, doc.root, "files") } else { 0 - 1 };
+    if json.kind_of(&doc, version) != 2 || json.as_i64(&doc, version) != 1 || (files >= 0 && json.kind_of(&doc, files) != 5) {
+        r.ok = false;
+        r.err = strutil.copy_str("pawl.contracts.json: must be a version 1 contract registry");
+        return r;
     }
-    i = 0;
-    while i < lines.len() {
-        let t: String = strutil.trim(lines[i].as_str());
-        let mut kind: String = String.new();
-        if strutil.starts_with(t.as_str(), "def ") { kind = strutil.copy_str("def "); }
-        if strutil.starts_with(t.as_str(), "async def ") { kind = strutil.copy_str("async def "); }
-        if strutil.starts_with(t.as_str(), "class ") { kind = strutil.copy_str("class "); }
-        if kind.len() > 0 {
-            let rest: String = strutil.substr(t.as_str(), kind.len(), t.as_bytes().len());
-            let mut name: String = String.new();
-            let rb = rest.as_bytes();
+    let mut i: i32 = 0;
+    while i < json.count_of(&doc, files) {
+        let item: i32 = json.child_at(&doc, files, i);
+        if json.kind_of(&doc, item) != 3 {
+            r.ok = false;
+            r.err = strutil.copy_str("pawl.contracts.json: 'files' must map strings to strings");
+        }
+        r.files.push(json.key_at(&doc, files, i));
+        r.hashes.push(json.text_of(&doc, item));
+        i = i + 1;
+    }
+    r
+}
+
+fn effective(c: &Change) -> String {
+    strutil.copy_string(if c.rel.len() > 0 { &c.rel } else { &c.path })
+}
+
+fn in_patterns(c: &Change, patterns: &Vec<String>) -> bool {
+    glob.matches_any(effective(c).as_str(), patterns) || glob.matches_any(c.path.as_str(), patterns)
+}
+
+fn index_of(items: &Vec<String>, needle: &str) -> i32 {
+    let mut i: usize = 0;
+    while i < items.len() {
+        if str_eq(items[i].as_str(), needle) { return i as i32; }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+fn has_doc_move(m: &Moves, paths: &Vec<String>, path: &str, name: &str) -> bool {
+    let mut i: usize = 0;
+    while i < paths.len() {
+        if str_eq(paths[i].as_str(), path) && str_eq(m.doc_name[i].as_str(), name) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// A deleted contract paired with an added identical file is a move, and so is a
+// marked docstring that leaves one file and appears unchanged in another.
+pub fn detect_moves(changes: &Vec<Change>, patterns: &Vec<String>) -> Moves {
+    let mut m: Moves = Moves {
+        files: Vec.new(), targets: Vec.new(), intact: Vec.new(),
+        doc_from: Vec.new(), doc_name: Vec.new(), doc_to: Vec.new(),
+    };
+    let mut i: usize = 0;
+    while i < changes.len() {
+        if str_eq(changes[i].status.as_str(), "D") && changes[i].has_base && in_patterns(&changes[i], patterns) {
+            let digest: String = file_hash(changes[i].base_text.as_str());
             let mut k: usize = 0;
-            while k < rb.len() && rb[k] != 40 && rb[k] != 58 && rb[k] != 32 {
-                name.push(rb[k] as char);
+            while k < changes.len() {
+                if str_eq(changes[k].status.as_str(), "A") && changes[k].has_head
+                    && !strutil.vec_contains(&m.targets, changes[k].path.as_str())
+                    && str_eq(file_hash(changes[k].head_text.as_str()).as_str(), digest.as_str()) {
+                    m.files.push(strutil.copy_string(&changes[i].path));
+                    m.targets.push(strutil.copy_string(&changes[k].path));
+                    m.intact.push(in_patterns(&changes[k], patterns));
+                    break;
+                }
                 k = k + 1;
             }
-            // look ahead for docstring
-            let mut j: usize = i + 1;
-            while j < lines.len() && strutil.trim(lines[j].as_str()).len() == 0 {
-                j = j + 1;
-            }
-            if j < lines.len() {
-                let dt: String = strutil.trim(lines[j].as_str());
-                if strutil.starts_with(dt.as_str(), "\"\"\"") || strutil.starts_with(dt.as_str(), "'''") {
-                    let mut jj: usize = j;
-                    let doc: String = read_docstring(&lines, &mut jj);
-                    if is_contract_doc(doc.as_str()) {
-                        names.push(name);
-                        hashes.push(docstring_hash(doc.as_str()));
+        }
+        i = i + 1;
+    }
+    let mut before: Vec<Docs> = Vec.new();
+    let mut after: Vec<Docs> = Vec.new();
+    i = 0;
+    while i < changes.len() {
+        let py: bool = strutil.ends_with(changes[i].path.as_str(), ".py");
+        before.push(contract_docstrings(if py { changes[i].base_text.as_str() } else { "" }));
+        after.push(contract_docstrings(if py { changes[i].head_text.as_str() } else { "" }));
+        i = i + 1;
+    }
+    i = 0;
+    while i < changes.len() {
+        let mut n: usize = 0;
+        while n < before[i].names.len() {
+            let name = before[i].names[n].as_str();
+            let digest = before[i].hashes[n].as_str();
+            if !str_eq(hash_of(&after[i], name).as_str(), digest) {
+                let mut k: usize = 0;
+                while k < changes.len() {
+                    if k != i && str_eq(hash_of(&after[k], name).as_str(), digest) && !str_eq(hash_of(&before[k], name).as_str(), digest)
+                        && !has_doc_move(&m, &m.doc_to, changes[k].path.as_str(), name) {
+                        m.doc_from.push(strutil.copy_string(&changes[i].path));
+                        m.doc_name.push(strutil.copy_str(name));
+                        m.doc_to.push(strutil.copy_string(&changes[k].path));
+                        break;
                     }
+                    k = k + 1;
                 }
             }
+            n = n + 1;
         }
+        i = i + 1;
+    }
+    m
+}
+
+fn docstring_findings(c: &Change, moves: &Moves, out: &mut Vec<String>) {
+    let before: Docs = contract_docstrings(c.base_text.as_str());
+    let after: Docs = contract_docstrings(c.head_text.as_str());
+    let mut names: Vec<String> = strutil.clone_vec(&before.names);
+    strutil.push_all(&mut names, &strutil.minus(&after.names, &before.names));
+    strutil.sort_strings(&mut names);
+    let mut i: usize = 0;
+    while i < names.len() {
+        let name = names[i].as_str();
+        let was: String = hash_of(&before, name);
+        let now: String = hash_of(&after, name);
+        let mut verb: String = String.new();
+        if was.len() == 0 {
+            if !has_doc_move(moves, &moves.doc_to, c.path.as_str(), name) { verb = strutil.copy_str(" added"); }
+        } else if now.len() == 0 {
+            if !has_doc_move(moves, &moves.doc_from, c.path.as_str(), name) { verb = strutil.copy_str(" removed"); }
+        } else if !str_eq(was.as_str(), now.as_str()) {
+            verb = strutil.copy_str(" changed");
+        }
+        let repeat: bool = i > 0 && str_eq(names[i - 1].as_str(), name);
+        if verb.len() > 0 && !repeat { out.push(strutil.cat("contract docstring ", name, verb.as_str())); }
         i = i + 1;
     }
 }
 
-fn read_docstring(lines: &Vec<String>, i: &mut usize) -> String {
-    let first: String = strutil.trim(lines[*i].as_str());
-    let quote: String = if strutil.starts_with(first.as_str(), "\"\"\"") { strutil.copy_str("\"\"\"") } else { strutil.copy_str("'''") };
-    let mut body: String = String.new();
-    let after: String = strutil.substr(first.as_str(), 3, first.as_bytes().len());
-    if strutil.contains(after.as_str(), quote.as_str()) {
-        let idx: i32 = strutil.index_of(after.as_str(), quote.as_str());
-        *i = *i + 1;
-        return strutil.substr(after.as_str(), 0, idx as usize);
-    }
-    body.push_str(after.as_str());
-    let mut j: usize = *i + 1;
-    while j < lines.len() {
-        body.push(10 as char);
-        if strutil.contains(lines[j].as_str(), quote.as_str()) {
-            let idx: i32 = strutil.index_of(lines[j].as_str(), quote.as_str());
-            body.push_str(strutil.substr(lines[j].as_str(), 0, idx as usize).as_str());
-            *i = j + 1;
-            return body;
+// SPEC_AUTHORITY_CHANGED messages for one changed file.
+pub fn findings(c: &Change, verb: &str, patterns: &Vec<String>, registry: &Registry, moves: &Moves) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let from: i32 = index_of(&moves.files, c.path.as_str());
+    let to: i32 = index_of(&moves.targets, c.path.as_str());
+    let protected: bool = in_patterns(c, patterns);
+    if protected {
+        if from >= 0 && !moves.intact[from as usize] {
+            out.push(strutil.cat("normative contract moved out of protected paths to ", moves.targets[from as usize].as_str(), ""));
+        } else if from < 0 && to < 0 {
+            out.push(strutil.cat("normative contract ", verb, ""));
         }
-        body.push_str(lines[j].as_str());
-        j = j + 1;
     }
-    *i = j;
-    body
-}
-
-pub fn file_hash(text: &str) -> String {
-    sha256.hex_digest(text)
+    if strutil.ends_with(c.path.as_str(), ".py") { docstring_findings(c, moves, &mut out); }
+    let k: i32 = index_of(&registry.files, effective(c).as_str());
+    if k >= 0 && !protected && from < 0 {
+        if !c.has_head || !str_eq(file_hash(c.head_text.as_str()).as_str(), registry.hashes[k as usize].as_str()) {
+            out.push(strutil.copy_str("registered contract hash mismatch"));
+        }
+    }
+    out
 }

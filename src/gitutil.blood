@@ -1,10 +1,6 @@
 mod strutil;
 mod effects;
 
-pub fn git_ok(root: &str, args: &Vec<String>, out: &mut String) -> i32 / {effects.Git} {
-    perform effects.Git.run(root, args, out)
-}
-
 pub fn toplevel(root: &str, out: &mut String) -> bool / {effects.Git} {
     let mut args: Vec<String> = Vec.new();
     args.push(strutil.copy_str("rev-parse"));
@@ -48,43 +44,34 @@ pub fn show(root: &str, reference: &str, path: &str, out: &mut String) -> bool /
     perform effects.Git.show(root, reference, path, out)
 }
 
+fn words(text: &str) -> Vec<String> {
+    strutil.split_char(text, 32)
+}
+
+// Changed and untracked files between `base` and the working tree. Paths are
+// read NUL separated: git quotes unusual names otherwise, and a quoted path
+// matches no protected or test pattern.
 pub fn changed_files(root: &str, base: &str, statuses: &mut Vec<String>, paths: &mut Vec<String>) -> bool / {effects.Git} {
-    let mut args: Vec<String> = Vec.new();
-    args.push(strutil.copy_str("diff"));
-    args.push(strutil.copy_str("--name-status"));
-    args.push(strutil.copy_str("--no-renames"));
+    let mut args: Vec<String> = words("diff --name-status --no-renames -z");
     args.push(strutil.copy_str(base));
     args.push(strutil.copy_str("--"));
     let mut out: String = String.new();
-    let code: i32 = perform effects.Git.run(root, &args, &mut out);
-    if code != 0 {
-        return false;
-    }
-    let lines: Vec<String> = strutil.split_lines(out.as_str());
+    if perform effects.Git.run(root, &args, &mut out) != 0 { return false; }
+    let fields: Vec<String> = strutil.split_char(out.as_str(), 0);
     let mut i: usize = 0;
-    while i < lines.len() {
-        if strutil.trim(lines[i].as_str()).len() > 0 {
-            let parts: Vec<String> = strutil.split_char(lines[i].as_str(), 9);
-            if parts.len() >= 2 {
-                let st: String = strutil.substr(parts[0].as_str(), 0, 1);
-                statuses.push(st);
-                paths.push(strutil.copy_string(&parts[1]));
-            }
-        }
-        i = i + 1;
+    while i + 1 < fields.len() {
+        statuses.push(strutil.substr(fields[i].as_str(), 0, 1));
+        paths.push(strutil.copy_string(&fields[i + 1]));
+        i = i + 2;
     }
-    let mut args2: Vec<String> = Vec.new();
-    args2.push(strutil.copy_str("ls-files"));
-    args2.push(strutil.copy_str("--others"));
-    args2.push(strutil.copy_str("--exclude-standard"));
     let mut out2: String = String.new();
-    perform effects.Git.run(root, &args2, &mut out2);
-    let lines2: Vec<String> = strutil.split_lines(out2.as_str());
+    if perform effects.Git.run(root, &words("ls-files --others --exclude-standard -z"), &mut out2) != 0 { return false; }
+    let extra: Vec<String> = strutil.split_char(out2.as_str(), 0);
     i = 0;
-    while i < lines2.len() {
-        if strutil.trim(lines2[i].as_str()).len() > 0 {
+    while i < extra.len() {
+        if extra[i].len() > 0 {
             statuses.push(strutil.copy_str("A"));
-            paths.push(strutil.trim(lines2[i].as_str()));
+            paths.push(strutil.copy_string(&extra[i]));
         }
         i = i + 1;
     }

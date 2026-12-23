@@ -8,16 +8,6 @@ mod gitutil;
 mod effects;
 mod sys;
 
-fn clone_ids(v: &Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
-    let mut i: usize = 0;
-    while i < v.len() {
-        out.push(strutil.copy_string(&v[i]));
-        i = i + 1;
-    }
-    out
-}
-
 fn file_of_id(id: &str) -> String {
     let idx: i32 = strutil.index_of(id, "::");
     if idx < 0 {
@@ -252,7 +242,7 @@ fn collect_weakened(report: &check.CheckReport, paths: &Vec<String>, out: &mut V
             msg.push_str(": ");
             msg.push_str(report.problems[i].message.as_str());
             msg.push(41 as char);
-            out.push(one("TESTS_WEAKENED_REPLAY", "block", join_paths(paths).as_str(), msg.as_str(), clone_ids(&report.problems[i].ids)));
+            out.push(one("TESTS_WEAKENED_REPLAY", "block", join_paths(paths).as_str(), msg.as_str(), strutil.clone_vec(&report.problems[i].ids)));
         }
         i = i + 1;
     }
@@ -294,7 +284,8 @@ pub fn replay_base_tests(cfg: &config.Config, mb: &str, paths: &Vec<String>, ci:
     }
     let mut statuses: Vec<String> = Vec.new();
     let mut changed: Vec<String> = Vec.new();
-    gitutil.changed_files(top.as_str(), "HEAD", &mut statuses, &mut changed);
+    // A worktree that is not the candidate code would replay the wrong thing.
+    let mut staged: bool = gitutil.changed_files(top.as_str(), "HEAD", &mut statuses, &mut changed);
     let mut i: usize = 0;
     while i < changed.len() {
         let dst: String = strutil.join_slash(wt.as_str(), changed[i].as_str());
@@ -303,7 +294,7 @@ pub fn replay_base_tests(cfg: &config.Config, mb: &str, paths: &Vec<String>, ci:
         } else {
             let src: String = strutil.join_slash(top.as_str(), changed[i].as_str());
             if perform effects.Fs.is_file(src.as_str()) {
-                copy_file(src.as_str(), dst.as_str());
+                staged = copy_file(src.as_str(), dst.as_str()) && staged;
             }
         }
         i = i + 1;
@@ -313,9 +304,14 @@ pub fn replay_base_tests(cfg: &config.Config, mb: &str, paths: &Vec<String>, ci:
         let mut content: String = String.new();
         if gitutil.show(top.as_str(), mb, paths[i].as_str(), &mut content) {
             let dst: String = strutil.join_slash(wt.as_str(), paths[i].as_str());
-            write_text(dst.as_str(), content.as_str());
+            staged = write_text(dst.as_str(), content.as_str()) && staged;
         }
         i = i + 1;
+    }
+    if !staged {
+        cleanup_worktree(top.as_str(), wt.as_str(), tmp.as_str());
+        *err = strutil.copy_str("could not prepare the replay worktree");
+        return false;
     }
     let mut replay_cfg: config.Config = config.clone_config(cfg);
     if pre.len() > 0 {
@@ -347,18 +343,10 @@ pub fn replay_base_tests(cfg: &config.Config, mb: &str, paths: &Vec<String>, ci:
         i = i + 1;
     }
     let mut ncfg: config.Config = config.clone_config(&replay_cfg);
-    let mut nbase: baseline.Baseline = baseline.Baseline {
-        ok: true, err: String.new(), suites: Vec.new(), metrics: Vec.new(), quarantine: Vec.new(), updated: String.new(),
-    };
+    let mut nbase: baseline.Baseline = baseline.empty();
     let can_narrow: bool = rel_paths.len() == paths.len() && narrow(&replay_cfg, &base, &rel_paths, &mut ncfg, &mut nbase);
     let mut used_narrow: bool = false;
-    let mut report: check.CheckReport = check.CheckReport {
-        status: strutil.copy_str("pass"), error: String.new(), exit_code: 0, problems: Vec.new(), notes: Vec.new(),
-        suite_names: Vec.new(), suite_failures: Vec.new(), suite_base_failures: Vec.new(),
-        suite_collected: Vec.new(), suite_base_collected: Vec.new(),
-        metric_names: Vec.new(), metric_values: Vec.new(), metric_baselines: Vec.new(), metric_dirs: Vec.new(),
-        config_source: String.new(),
-    };
+    let mut report: check.CheckReport = check.new_report();
     if can_narrow {
         ncfg.root = strutil.copy_string(&replay_cfg.root);
         let nreport: check.CheckReport = check.run_check(&ncfg, &nbase, ci, false, today_days);

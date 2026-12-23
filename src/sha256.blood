@@ -106,9 +106,9 @@ fn push_hex(out: &mut String, v: u32) {
     while i >= 0 {
         let nibble: u32 = (v >> ((i as u32) * 4)) & 15;
         if nibble < 10 {
-            out.push(((nibble as u8) + 48) as char);
+            strutil.push_byte(out, ((nibble as u8) + 48));
         } else {
-            out.push(((nibble as u8) - 10 + 97) as char);
+            strutil.push_byte(out, ((nibble as u8) - 10 + 97));
         }
         i = i - 1;
     }
