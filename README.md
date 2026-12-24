@@ -13,6 +13,13 @@ Anything it cannot read or does not support is an error (exit 2): an unknown opt
 
 Not ported: adapters other than pytest, isolation re-runs, `init`, `report`, `hook`, `escalate`, `quarantine`, `mutate`, `contracts`, and `update --orders`. JSON reports omit `isolation`, `scorecard`, and `next_steps`.
 
+Known gaps, shared with the pinned oracle. `guard` passes these four changes, and parity keeps them until the pin moves to a Pawl release with the fixes (Zero-State-LLC/pawl#57 and #60):
+
+- a removed test line that starts with `--`
+- a changed Rust attribute such as `#[should_panic]`
+- an existing `__eq__` whose body becomes `return True`
+- a new `setup.cfg` that deselects tests
+
 The state machines behind the gate are listed in [docs/STATE_MACHINES.md](docs/STATE_MACHINES.md).
 
 ## Toolchain pins
