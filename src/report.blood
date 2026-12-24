@@ -19,7 +19,7 @@ fn emit_ids(out: &mut String, ids: &Vec<String>) {
     out.push(93 as char);
 }
 
-pub fn version() -> String { strutil.copy_str("0.3.0") }
+pub fn version() -> String { strutil.copy_str("0.4.0") }
 
 // The fields every document starts with.
 fn header(kind: &str, status: &str, exit_code: i32) -> String / {effects.Clock} {

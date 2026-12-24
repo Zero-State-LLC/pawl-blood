@@ -59,9 +59,16 @@ fn view(name: &str, text: &str, out: &mut String) -> bool {
     true
 }
 
-pub fn changed(path: &str, base_text: &str, head_text: &str) -> bool {
+// A missing file has no settings. A new pyproject.toml or setup.cfg steers tests
+// that already exist; a new package.json or Cargo.toml describes its own package.
+pub fn changed(path: &str, status: &str, base: &str, head: &str) -> bool {
     let name: String = strutil.basename(path);
     if !strutil.vec_contains(&strutil.split_char("pyproject.toml setup.cfg package.json Cargo.toml", 32), name.as_str()) { return false; }
+    let is_json: bool = str_eq(name.as_str(), "package.json");
+    if str_eq(status, "A") && (is_json || str_eq(name.as_str(), "Cargo.toml")) { return false; }
+    let empty: &str = if is_json { "{}" } else { "" };
+    let base_text: &str = if str_eq(status, "A") { empty } else { base };
+    let head_text: &str = if str_eq(status, "D") { empty } else { head };
     let mut a: String = String.new();
     let mut b: String = String.new();
     if !view(name.as_str(), base_text, &mut a) || !view(name.as_str(), head_text, &mut b) { return true; }

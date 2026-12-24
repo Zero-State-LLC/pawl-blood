@@ -248,7 +248,7 @@ fn collect_weakened(report: &check.CheckReport, paths: &Vec<String>, out: &mut V
     }
 }
 
-pub fn replay_base_tests(cfg: &config.Config, mb: &str, paths: &Vec<String>, ci: bool, today_days: i64, findings: &mut Vec<ReplayFinding>, err: &mut String) -> bool / {effects.Fs, effects.Proc, effects.Git, effects.Clock} {
+pub fn replay_base_tests(cfg: &config.Config, mb: &str, paths: &Vec<String>, ci: bool, today_days: i64, findings: &mut Vec<ReplayFinding>, err: &mut String) -> bool / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env} {
     let mut top: String = String.new();
     if !gitutil.toplevel(cfg.root.as_str(), &mut top) {
         *err = strutil.copy_str("git rev-parse --show-toplevel failed");

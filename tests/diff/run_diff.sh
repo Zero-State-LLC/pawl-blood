@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Differential harness: pawl-blood vs Python Pawl 0.6.0 (beff5e371a / v0.6.0).
+# Differential harness: pawl-blood vs Python Pawl 0.6.1 (5081cd647c / v0.6.1).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PAWL_BIN="${PAWL_BIN:-pawl}"
 PB="${PAWL_BLOOD_BIN:-$ROOT/build/pawl-blood}"
-ORACLE_COMMIT="beff5e371a369301fb0077150402e94cd6e0ab98"
+ORACLE_COMMIT="5081cd647c80bbc4648b6c170a6c0e4ff68b7a8d"
 ORACLE_REPO="${PAWL_ORACLE_REPO:-https://github.com/Zero-State-LLC/pawl.git}"
 fail=0
 
@@ -85,7 +85,7 @@ compare() {
     pb_codes="$(codes_guard "$pb_json" || true)"
     py_codes="$(codes_guard "$py_json" || true)"
   fi
-  printf '%s: pawl-blood exit %s codes [%s] | pawl 0.6.0 exit %s codes [%s]\n' \
+  printf '%s: pawl-blood exit %s codes [%s] | pawl 0.6.1 exit %s codes [%s]\n' \
     "$label" "$pb_exit" "$pb_codes" "$py_exit" "$py_codes"
   if [ "$pb_exit" != "$py_exit" ] || [ "$pb_codes" != "$py_codes" ]; then
     echo "MISMATCH $label" >&2

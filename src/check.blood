@@ -152,7 +152,16 @@ pub fn compare_suite(
     report.suite_base_collected.push(base.collected);
 }
 
-pub fn run_check(cfg: &config.Config, base: &baseline.Baseline, ci: bool, lock: bool, today_days: i64) -> CheckReport / {effects.Fs, effects.Proc, effects.Clock} {
+// A run that could not be measured has no verdict: the report carries the reason
+// and drops anything compared before it.
+fn unmeasured(cfg: &config.Config, msg: &str) -> CheckReport {
+    let mut r: CheckReport = new_report();
+    r.config_source = strutil.copy_string(&cfg.source);
+    set_error(&mut r, 2, msg);
+    r
+}
+
+pub fn run_check(cfg: &config.Config, base: &baseline.Baseline, ci: bool, lock: bool, today_days: i64) -> CheckReport / {effects.Fs, effects.Proc, effects.Clock, effects.Env} {
     let mut report: CheckReport = new_report();
     report.config_source = strutil.copy_string(&cfg.source);
     let mut tracked: Vec<String> = Vec.new();
@@ -181,14 +190,7 @@ pub fn run_check(cfg: &config.Config, base: &baseline.Baseline, ci: bool, lock: 
             continue;
         }
         if !str_eq(cfg.suites[si].adapter.as_str(), "pytest") {
-            set_error(&mut report, 2, "pawl-blood supports the pytest adapter only");
-            return report;
-        }
-        let bidx: i32 = baseline.find_suite(base, cfg.suites[si].name.as_str());
-        if bidx < 0 {
-            add_problem(&mut report, "NOT_IN_BASELINE", cfg.suites[si].name.as_str(), "no baseline entry; run 'pawl update'", Vec.new());
-            si = si + 1;
-            continue;
+            return unmeasured(cfg, "pawl-blood supports the pytest adapter only");
         }
         let mut runs: Vec<adapters_pytest.SuiteRun> = Vec.new();
         let orders: i32 = cfg.suites[si].check_orders;
@@ -203,11 +205,17 @@ pub fn run_check(cfg: &config.Config, base: &baseline.Baseline, ci: bool, lock: 
                 label.as_str()
             );
             if !run.ok {
-                set_error(&mut report, 2, run.err.as_str());
-                return report;
+                return unmeasured(cfg, run.err.as_str());
             }
             runs.push(run);
             oi = oi + 1;
+        }
+        // Looked up after the run: a broken suite is an error, recorded or not.
+        let bidx: i32 = baseline.find_suite(base, cfg.suites[si].name.as_str());
+        if bidx < 0 {
+            add_problem(&mut report, "NOT_IN_BASELINE", cfg.suites[si].name.as_str(), "no baseline entry; run 'pawl update'", Vec.new());
+            si = si + 1;
+            continue;
         }
         let q: Vec<String> = baseline.active_quarantine(base, cfg.suites[si].name.as_str(), today_days);
         compare_suite(&cfg.suites[si], &base.suites[bidx as usize], &runs, &q, lock, &mut report);
@@ -221,8 +229,7 @@ pub fn run_check(cfg: &config.Config, base: &baseline.Baseline, ci: bool, lock: 
         }
         let got: metrics.Reading = metrics.measure(&cfg.metrics[si], cfg.root.as_str());
         if !got.ok {
-            set_error(&mut report, 2, got.err.as_str());
-            return report;
+            return unmeasured(cfg, got.err.as_str());
         }
         let value: f64 = got.value;
         let midx: i32 = baseline.find_metric(base, cfg.metrics[si].name.as_str());

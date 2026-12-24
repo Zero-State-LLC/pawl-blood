@@ -1,4 +1,4 @@
-// Skip-marker scan: Pawl 0.6.0's SKIP_MARKERS. `# pragma: no cover` is not a skip.
+// Skip-marker scan: Pawl 0.6.1's SKIP_MARKERS. `# pragma: no cover` is not a skip.
 
 mod strutil;
 mod tables;

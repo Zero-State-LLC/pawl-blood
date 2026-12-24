@@ -161,8 +161,8 @@ pub fn parse_baseline(text: &str, source: &str) -> Baseline {
             known.push(strutil.copy_str("direction"));
             let vid: i32 = json.object_get(&doc, node, "value");
             let did: i32 = json.object_get(&doc, node, "direction");
-            if vid < 0 || json.kind_of(&doc, vid) != 2 {
-                fail_b(&mut b, "metric needs a numeric value");
+            if vid < 0 || json.kind_of(&doc, vid) != 2 || !strutil.is_finite(json.as_f64(&doc, vid)) {
+                fail_b(&mut b, "metric needs a finite numeric value");
                 return b;
             }
             if did < 0 || json.kind_of(&doc, did) != 3 {
