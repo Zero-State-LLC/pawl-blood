@@ -3,57 +3,6 @@
 # which defines fresh, compare, run_check, run_guard, and the `fail` flag.
 # Set ONLY_GATE_CASES=1 to run this file without the older scenarios.
 
-commit_all() {
-  git add -A
-  git -c user.email=demo@example.com -c user.name=demo commit -qm "$1"
-}
-run_check_args() {
-  local label="$1"
-  shift
-  set +e
-  "$PB" check --json --skip-preflight "$@" > pb.json; local pb=$?
-  "$PAWL_BIN" check --json --skip-preflight "$@" > py.json; local py=$?
-  set -e
-  compare "$label" check "$pb" "$py" pb.json py.json
-}
-# edit_baseline '<python statements using d (the document) and s (suite "tests")>'
-edit_baseline() {
-  python3 - "$1" << 'PY'
-import json, sys
-p = "pawl.baseline.json"
-d = json.load(open(p))
-s = d["suites"]["tests"]
-exec(sys.argv[1])
-open(p, "w").write(json.dumps(d, indent=2) + "\n")
-PY
-}
-edit_config() {
-  python3 - "$1" << 'PY'
-import sys
-from pathlib import Path
-p = Path("pawl.toml")
-t = p.read_text()
-exec(sys.argv[1])
-p.write_text(t)
-PY
-}
-# Findings of every severity must agree, not only blocks.
-run_guard_all() {
-  local label="$1"
-  shift
-  run_guard "$label" "$@"
-  if ! python3 - "$label" << 'PY'
-import json, sys
-def rows(p):
-    return sorted((f["rule"], f["severity"], f["path"]) for f in json.load(open(p)).get("findings", []))
-a, b = rows("pb.json"), rows("py.json")
-if a != b:
-    print(f"MISMATCH {sys.argv[1]} findings\n  pawl-blood {a}\n  pawl       {b}", file=sys.stderr)
-    raise SystemExit(1)
-PY
-  then fail=1; fi
-}
-
 # --- check: the trusted ref decides, not the branch -------------------------
 break_add='t=open("calc/__init__.py").read().replace("return a - b","return a + b"); open("calc/__init__.py","w").write(t)'
 fresh; git checkout -qb agent
@@ -90,13 +39,6 @@ for args in "check --trusted main" "check --bogus" "guard --base main --reply" "
 done
 
 # --- check: metrics ----------------------------------------------------------
-metric_case() {  # label, script, extract, baseline value, extra config line
-  fresh
-  printf '%s\n' "$2" > metric.py
-  printf '\n[[metric]]\nname = "m"\ncommand = "python3 metric.py"\ndirection = "down"\nextract = '"'%s'"'\n%s\n' "$3" "${5:-}" >> pawl.toml
-  edit_baseline "d['metrics']['m'] = {'value': $4, 'direction': 'down'}"
-  run_check_args "$1"
-}
 metric_case "metric-regex-regression" "print('errors: 9')" 'regex:errors: (\d+)' 3
 metric_case "metric-regex-same" "print('errors: 1'); print('errors: 3')" 'regex:errors: (\d+)' 3
 metric_case "metric-regex-float" "print('TOTAL 10 2 85.79%')" 'regex:^TOTAL.*?([\d.]+)%$' 85.79

@@ -52,7 +52,7 @@ export BLOOD_RUST_RUNTIME=$BLOOD_ROOT/bootstrap/libblood_runtime_blood.a
 
 ```bash
 ./scripts/test_unit.sh          # panic-based unit tests
-./scripts/mutate_harness.sh     # broken rule must fail the unit suite
+./scripts/mutate_rules.py       # breaks 11 gate rules; each must be noticed (needs the oracle below)
 # Python Pawl 0.6.0 on PATH, plus pytest:
 ./tests/diff/run_diff.sh
 ```
@@ -79,5 +79,5 @@ Exit codes match Pawl: 0 pass, 1 regression/tampering, 2 fail closed, 3 prefligh
 src/           Blood sources (effects, FFI runner, parsers, check, guard, replay, update)
 docs/          state machines
 scripts/       build, unit tests, mutation harness
-tests/diff/    differential harness against Pawl 0.6.0 (gate_cases.sh: trust boundary)
+tests/diff/    differential harness against Pawl 0.6.0 (gate_cases.sh: trust boundary; rule_cases.sh: one rule each)
 ```
