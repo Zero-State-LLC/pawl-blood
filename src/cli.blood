@@ -1,346 +1,220 @@
+// Command line. Every option is declared per command, and anything else is an
+// error: an ignored option is a gate the caller believes is on.
+
 mod strutil;
-mod sys;
 mod config;
 mod baseline;
 mod check;
 mod guard;
-mod gitutil;
+mod gate;
 mod preflight;
 mod report;
 mod effects;
 mod trust;
 mod update;
 
-fn arg_has(flag: &str) -> bool {
-    let n: i32 = args_count();
-    let mut i: i32 = 1;
-    while i < n {
-        if str_eq(args_get(i), flag) { return true; }
-        i = i + 1;
-    }
-    false
+struct Args {
+    ok: bool,
+    err: String,
+    command: String,
+    flags: Vec<String>,
+    keys: Vec<String>,
+    vals: Vec<String>,
 }
 
-fn arg_opt(flag: &str) -> String {
-    let n: i32 = args_count();
-    let mut i: i32 = 1;
-    while i < n {
-        if str_eq(args_get(i), flag) {
-            if i + 1 < n {
-                return strutil.copy_str(args_get(i + 1));
+fn flags_for(command: &str) -> Vec<String> {
+    if str_eq(command, "check") { return strutil.split_char("--json --ci --approved --bootstrap --skip-preflight --lock --no-lock", 32); }
+    if str_eq(command, "guard") { return strutil.split_char("--json --ci --approved --bootstrap --replay", 32); }
+    strutil.split_char("--json --ci --skip-preflight --loosen --allow-order-dependent", 32)
+}
+
+fn options_for(command: &str) -> Vec<String> {
+    if str_eq(command, "check") { return strutil.split_char("--root --trusted-ref --orders", 32); }
+    if str_eq(command, "guard") { return strutil.split_char("--root --base", 32); }
+    strutil.split_char("--root --reason", 32)
+}
+
+fn bad(a: &mut Args, msg: &str, what: &str) {
+    if a.ok {
+        a.ok = false;
+        a.err = strutil.cat(msg, what, "");
+    }
+}
+
+// `--root PATH` may also come before the command, as in Pawl.
+fn parse(words: &Vec<String>) -> Args {
+    let mut a: Args = Args { ok: true, err: String.new(), command: String.new(), flags: Vec.new(), keys: Vec.new(), vals: Vec.new() };
+    let mut i: usize = 0;
+    while a.ok && i < words.len() {
+        let word = words[i].as_str();
+        let eq: i32 = strutil.index_of(word, "=");
+        let name: String = if eq > 0 && strutil.starts_with(word, "--") { strutil.substr(word, 0, eq as usize) } else { strutil.copy_str(word) };
+        let known: bool = if a.command.len() == 0 { str_eq(name.as_str(), "--root") } else { strutil.vec_contains(&options_for(a.command.as_str()), name.as_str()) };
+        if known {
+            let mut value: String = strutil.substr(word, name.len() + 1, words[i].len());
+            if eq < 0 {
+                i = i + 1;
+                if i >= words.len() || strutil.starts_with(words[i].as_str(), "--") { bad(&mut a, "expected a value after ", name.as_str()); }
+                else { value = strutil.copy_string(&words[i]); }
             }
+            if a.ok && value.len() == 0 { bad(&mut a, "empty value for ", name.as_str()); }
+            a.keys.push(name);
+            a.vals.push(value);
+        } else if a.command.len() == 0 {
+            if !strutil.vec_contains(&strutil.split_char("check guard update", 32), word) { bad(&mut a, "unknown command ", word); }
+            a.command = strutil.copy_str(word);
+        } else if strutil.vec_contains(&flags_for(a.command.as_str()), word) {
+            a.flags.push(strutil.copy_str(word));
+        } else {
+            bad(&mut a, "unknown option ", word);
         }
         i = i + 1;
+    }
+    if a.ok && a.command.len() == 0 { bad(&mut a, "a command is required: check, guard, or update", ""); }
+    a
+}
+
+fn has(a: &Args, flag: &str) -> bool {
+    strutil.vec_contains(&a.flags, flag)
+}
+
+fn value(a: &Args, key: &str) -> String {
+    let mut i: usize = a.keys.len();
+    while i > 0 {
+        i = i - 1;
+        if str_eq(a.keys[i].as_str(), key) { return strutil.copy_string(&a.vals[i]); }
     }
     String.new()
 }
 
-fn command_name() -> String {
-    if args_count() < 2 {
-        return String.new();
-    }
-    strutil.copy_str(args_get(1))
-}
-
-fn load_root() -> String / {effects.Fs} {
-    let mut root: String = arg_opt("--root");
-    if root.len() == 0 {
-        root = strutil.copy_str(".");
-    }
-    let mut real: String = String.new();
-    perform effects.Fs.realpath(root.as_str(), &mut real);
-    if real.len() == 0 { real = sys.realpath_string(root.as_str()); }
-    real
-}
-
-fn read_file_fs(path: &str, out: &mut String) -> i32 / {effects.Fs} {
-    perform effects.Fs.read(path, out)
+fn usage() {
+    println_str(strutil.cat("pawl-blood ", report.version().as_str(), ": Blood port of Pawl 0.6.0").as_str());
+    println_str("usage: pawl-blood check [--json] [--root PATH] [--trusted-ref REF] [--ci] [--lock | --no-lock] [--orders N] [--approved] [--bootstrap] [--skip-preflight]");
+    println_str("       pawl-blood guard --base REF [--replay] [--json] [--root PATH] [--ci] [--approved] [--bootstrap]");
+    println_str("       pawl-blood update [--loosen --reason TEXT] [--allow-order-dependent] [--json] [--root PATH] [--ci] [--skip-preflight]");
 }
 
 pub fn run() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
-    let cmd: String = command_name();
-    if cmd.len() == 0 || str_eq(cmd.as_str(), "--help") || str_eq(cmd.as_str(), "help") {
-        println_str("pawl-blood 0.2.0 — Blood port of Pawl 0.6.0");
-        println_str("usage: pawl-blood check [--json] [--root PATH] [--ci] [--approved] [--bootstrap] [--skip-preflight]");
-        println_str("       pawl-blood guard --base REF [--replay] [--json] [--root PATH] [--ci] [--approved] [--bootstrap]");
-        println_str("       pawl-blood update [--loosen --reason TEXT] [--json] [--root PATH] [--ci] [--skip-preflight]");
+    let mut words: Vec<String> = Vec.new();
+    let mut i: i32 = 1;
+    while i < args_count() {
+        words.push(strutil.copy_str(args_get(i)));
+        i = i + 1;
+    }
+    if words.len() > 0 && str_eq(words[0].as_str(), "--version") {
+        println_str(strutil.cat("pawl-blood ", report.version().as_str(), "").as_str());
+        return 0;
+    }
+    let help: bool = strutil.vec_contains(&words, "--help") || strutil.vec_contains(&words, "help");
+    if help || words.len() == 0 {
+        usage();
+        return if help { 0 } else { 2 };
+    }
+    let a: Args = parse(&words);
+    if !a.ok {
+        println_str(strutil.cat("error: ", a.err.as_str(), "").as_str());
+        usage();
         return 2;
     }
-    if str_eq(cmd.as_str(), "check") {
-        return cmd_check();
-    }
-    if str_eq(cmd.as_str(), "guard") {
-        return cmd_guard();
-    }
-    if str_eq(cmd.as_str(), "update") {
-        return cmd_update();
-    }
-    println_str("unknown command");
-    2
-}
-
-fn cmd_check() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
-    let json_out: bool = arg_has("--json");
-    let ci: bool = arg_has("--ci");
-    let skip_pf: bool = arg_has("--skip-preflight");
-    let approved: bool = arg_has("--approved");
-    let bootstrap: bool = arg_has("--bootstrap");
-    let bypass: String = trust.refuse_ci_bypass(approved, bootstrap, ci);
-    if bypass.len() > 0 {
-        return fail_check(json_out, bypass.as_str());
-    }
-    let root: String = load_root();
-    let mut cfg_path: String = strutil.join_slash(root.as_str(), "pawl.toml");
-    if !perform effects.Fs.exists(cfg_path.as_str()) {
-        return fail_check(json_out, "no pawl.toml; run 'pawl init'");
-    }
-    let mut cfg_text: String = String.new();
-    if read_file_fs(cfg_path.as_str(), &mut cfg_text) != 0 {
-        return fail_check(json_out, "could not read pawl.toml");
-    }
-    let cfg: config.Config = config.parse_config(cfg_text.as_str(), root.as_str(), "pawl.toml");
-    if !cfg.ok {
-        return fail_check(json_out, cfg.err.as_str());
-    }
-    let mut bl_path: String = strutil.join_slash(root.as_str(), cfg.baseline.as_str());
-    if !perform effects.Fs.exists(bl_path.as_str()) {
-        return fail_check(json_out, "no baseline; run 'pawl init' or 'pawl update'");
-    }
-    let mut bl_text: String = String.new();
-    read_file_fs(bl_path.as_str(), &mut bl_text);
-    let bl: baseline.Baseline = baseline.parse_baseline(bl_text.as_str(), cfg.baseline.as_str());
-    if !bl.ok {
-        return fail_check(json_out, bl.err.as_str());
-    }
-    let today: i64 = perform effects.Clock.today_days();
-    let qerr: String = baseline.quarantine_ok(&bl, cfg.quarantine_max_days, today, cfg.baseline.as_str());
-    if qerr.len() > 0 {
-        return fail_check(json_out, qerr.as_str());
-    }
-    if !skip_pf {
-        let pf: String = preflight.run_preflight(&cfg);
-        if pf.len() > 0 {
-            let mut r: check.CheckReport = empty_check();
-            r.status = strutil.copy_str("error");
-            r.error = pf;
-            r.exit_code = 3;
-            emit_check(&r, json_out);
-            return 3;
-        }
-    }
-    let lock: bool = cfg.lock_in_ci && ci;
-    let r: check.CheckReport = check.run_check(&cfg, &bl, ci, lock, today);
-    emit_check(&r, json_out);
-    r.exit_code
-}
-
-fn load_guard_config(root: &str, base: &str, source: &mut String, cfg_text: &mut String) -> bool / {effects.Fs, effects.Git} {
-    let mut top: String = String.new();
-    if !gitutil.toplevel(root, &mut top) {
-        return false;
-    }
-    let mut mb: String = String.new();
-    if !gitutil.merge_base(root, base, &mut mb) {
-        return false;
-    }
-    let mut pre: String = String.new();
-    gitutil.prefix(root, &mut pre);
-    let mut cfg_rel: String = strutil.copy_string(&pre);
-    cfg_rel.push_str("pawl.toml");
-    *source = strutil.copy_str(base);
-    source.push(58 as char);
-    source.push_str(cfg_rel.as_str());
-    if gitutil.show(top.as_str(), mb.as_str(), cfg_rel.as_str(), cfg_text) {
-        return true;
-    }
-    let mut cfg_path: String = strutil.join_slash(root, "pawl.toml");
-    if read_file_fs(cfg_path.as_str(), cfg_text) != 0 {
-        return false;
-    }
-    *source = strutil.copy_str("pawl.toml");
-    true
-}
-
-fn cmd_guard() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
-    let json_out: bool = arg_has("--json");
-    let ci_flag: bool = arg_has("--ci");
-    let approved_flag: bool = arg_has("--approved");
-    let bootstrap: bool = arg_has("--bootstrap");
-    let replay: bool = arg_has("--replay");
-    let bypass: String = trust.refuse_ci_bypass(approved_flag, bootstrap, ci_flag);
-    if bypass.len() > 0 {
-        return fail_guard(json_out, bypass.as_str(), arg_opt("--base").as_str());
-    }
-    let base: String = arg_opt("--base");
-    if base.len() == 0 {
-        println_str("error: guard requires --base REF");
+    let mut root: String = value(&a, "--root");
+    if root.len() == 0 { root = strutil.copy_str("."); }
+    let mut real: String = String.new();
+    if !perform effects.Fs.realpath(root.as_str(), &mut real) {
+        println_str(strutil.cat("error: no such directory: ", root.as_str(), "").as_str());
         return 2;
     }
-    let root: String = load_root();
-    let mut source: String = String.new();
-    let mut cfg_text: String = String.new();
-    if !load_guard_config(root.as_str(), base.as_str(), &mut source, &mut cfg_text) {
-        return fail_guard(json_out, "no pawl.toml", base.as_str());
-    }
-    let cfg: config.Config = config.parse_config(cfg_text.as_str(), root.as_str(), source.as_str());
-    if !cfg.ok {
-        return fail_guard(json_out, cfg.err.as_str(), base.as_str());
-    }
-    let mut approved: bool = approved_flag;
-    let mut notes_pre: Vec<String> = Vec.new();
-    if !approved {
-        let lab: trust.LabelApproval = trust.label_approval(&cfg, root.as_str());
-        if lab.ok {
-            approved = true;
-            let mut note: String = strutil.copy_str("approved by label '");
-            note.push_str(cfg.approval_label.as_str());
-            note.push_str("' applied by ");
-            note.push_str(lab.actor.as_str());
-            notes_pre.push(note);
-        } else if lab.note.len() > 0 {
-            notes_pre.push(strutil.copy_string(&lab.note));
-        }
-    }
-    if approved && guard.loosening_lacks_reason(&cfg, base.as_str()) {
-        approved = false;
-        notes_pre.push(strutil.copy_str("approval rejected: this change loosens the ratchet and the debt log has no LOOSENED entry with a Reason. Run 'pawl update --loosen --reason \"why\"', then have a listed approver apply the pawl-approved label to this commit."));
-    }
-    let today: i64 = perform effects.Clock.today_days();
-    let ci: bool = ci_flag || trust.in_ci();
-    let mut r: guard.GuardReport = guard.run_guard(&cfg, base.as_str(), approved, replay, ci, today);
-    let mut n: usize = 0;
-    while n < notes_pre.len() {
-        r.notes.push(strutil.copy_string(&notes_pre[n]));
-        n = n + 1;
-    }
-    emit_guard(&r, json_out);
+    if str_eq(a.command.as_str(), "check") { return cmd_check(&a, real.as_str()); }
+    if str_eq(a.command.as_str(), "guard") { return cmd_guard(&a, real.as_str()); }
+    cmd_update(&a, real.as_str())
+}
+
+fn emit_check(a: &Args, r: &check.CheckReport, approval: &trust.Approval) -> i32 / {effects.Clock} {
+    let text: String = if has(a, "--json") { report.check_json(r, approval) } else { report.check_text(r) };
+    print_str(text.as_str());
     r.exit_code
 }
 
-fn cmd_update() -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
-    let json_out: bool = arg_has("--json");
-    let loosen: bool = arg_has("--loosen");
-    let reason: String = arg_opt("--reason");
-    let allow_od: bool = arg_has("--allow-order-dependent");
-    let ci: bool = arg_has("--ci");
-    let skip_pf: bool = arg_has("--skip-preflight");
-    let root: String = load_root();
-    let mut cfg_path: String = strutil.join_slash(root.as_str(), "pawl.toml");
-    if !perform effects.Fs.exists(cfg_path.as_str()) {
-        return fail_update(json_out, "no pawl.toml; run 'pawl init'");
-    }
-    let mut cfg_text: String = String.new();
-    if read_file_fs(cfg_path.as_str(), &mut cfg_text) != 0 {
-        return fail_update(json_out, "could not read pawl.toml");
-    }
-    let cfg: config.Config = config.parse_config(cfg_text.as_str(), root.as_str(), "pawl.toml");
-    if !cfg.ok {
-        return fail_update(json_out, cfg.err.as_str());
-    }
-    if !skip_pf {
-        let pf: String = preflight.run_preflight(&cfg);
-        if pf.len() > 0 {
-            if json_out {
-                print_str(report.update_json("error", 3, "preflight failed", pf.as_str()).as_str());
-            } else {
-                print_str("error: ");
-                println_str(pf.as_str());
-            }
-            return 3;
-        }
+fn check_failed(a: &Args, code: i32, msg: &str) -> i32 / {effects.Clock} {
+    let mut r: check.CheckReport = check.new_report();
+    check.set_error(&mut r, code, msg);
+    emit_check(a, &r, &trust.no_approval(""))
+}
+
+fn cmd_check(a: &Args, root: &str) -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
+    let bypass: String = trust.refuse_ci_bypass(has(a, "--approved"), has(a, "--bootstrap"), has(a, "--ci"));
+    if bypass.len() > 0 { return check_failed(a, 2, bypass.as_str()); }
+    let orders: String = value(a, "--orders");
+    if orders.len() > 0 && !(orders.len() < 4 && strutil.is_number(orders.as_str()) && strutil.parse_i64(orders.as_str()) > 0) {
+        return check_failed(a, 2, "--orders must be a positive integer");
     }
     let today: i64 = perform effects.Clock.today_days();
-    let r: update.UpdateResult = update.run_update(&cfg, loosen, reason.as_str(), allow_od, ci, today);
-    if json_out {
-        print_str(report.update_json(r.status.as_str(), r.exit_code, r.error.as_str(), r.message.as_str()).as_str());
-    } else {
-        let mut i: usize = 0;
-        while i < r.delta.loosened.len() {
-            print_str("  LOOSEN   ");
-            println_str(r.delta.loosened[i].as_str());
-            i = i + 1;
-        }
-        i = 0;
-        while i < r.delta.tightened.len() {
-            print_str("  tighten  ");
-            println_str(r.delta.tightened[i].as_str());
-            i = i + 1;
-        }
-        if r.error.len() > 0 {
-            print_str("error: ");
-            println_str(r.error.as_str());
-        }
-        if r.message.len() > 0 {
-            println_str(r.message.as_str());
-        }
+    let mut g: gate.Gate = gate.resolve(root, value(a, "--trusted-ref").as_str(), has(a, "--approved"), has(a, "--bootstrap"), true, today);
+    if !g.ok { return check_failed(a, 2, g.err.as_str()); }
+    if !has(a, "--skip-preflight") {
+        let why: String = preflight.run_preflight(&g.cfg);
+        if why.len() > 0 { return check_failed(a, 3, why.as_str()); }
     }
+    let mut i: usize = 0;
+    while orders.len() > 0 && i < g.cfg.suites.len() {
+        g.cfg.suites[i].check_orders = strutil.parse_i64(orders.as_str()) as i32;
+        i = i + 1;
+    }
+    let ci: bool = has(a, "--ci") || trust.in_ci();
+    let lock: bool = has(a, "--lock") || (g.cfg.lock_in_ci && ci && !has(a, "--no-lock"));
+    let mut r: check.CheckReport = check.run_check(&g.cfg, &g.base, ci, lock, today);
+    let mut notes: Vec<String> = strutil.clone_vec(&g.notes);
+    strutil.push_all(&mut notes, &r.notes);
+    r.notes = notes;
+    emit_check(a, &r, &g.approval)
+}
+
+fn emit_guard(a: &Args, r: &guard.GuardReport) -> i32 / {effects.Clock} {
+    let text: String = if has(a, "--json") { report.guard_json(r) } else { report.guard_text(r) };
+    print_str(text.as_str());
     r.exit_code
 }
 
-fn empty_check() -> check.CheckReport {
-    check.CheckReport {
-        status: strutil.copy_str("error"),
-        error: String.new(),
-        exit_code: 2,
-        problems: Vec.new(),
-        notes: Vec.new(),
-        suite_names: Vec.new(),
-        suite_failures: Vec.new(),
-        suite_base_failures: Vec.new(),
-        suite_collected: Vec.new(),
-        suite_base_collected: Vec.new(),
-        metric_names: Vec.new(),
-        metric_values: Vec.new(),
-        metric_baselines: Vec.new(),
-        metric_dirs: Vec.new(),
-        config_source: String.new(),
+fn guard_failed(a: &Args, base: &str, msg: &str) -> i32 / {effects.Clock} {
+    let mut r: guard.GuardReport = guard.new_report(base);
+    guard.set_error(&mut r, msg);
+    emit_guard(a, &r)
+}
+
+fn cmd_guard(a: &Args, root: &str) -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
+    let base: String = value(a, "--base");
+    if base.len() == 0 { return guard_failed(a, "", "guard requires --base REF"); }
+    let bypass: String = trust.refuse_ci_bypass(has(a, "--approved"), has(a, "--bootstrap"), has(a, "--ci"));
+    if bypass.len() > 0 { return guard_failed(a, base.as_str(), bypass.as_str()); }
+    let today: i64 = perform effects.Clock.today_days();
+    let g: gate.Gate = gate.resolve(root, base.as_str(), has(a, "--approved"), has(a, "--bootstrap"), false, today);
+    if !g.ok { return guard_failed(a, base.as_str(), g.err.as_str()); }
+    let ci: bool = has(a, "--ci") || trust.in_ci();
+    let mut r: guard.GuardReport = guard.run_guard(&g.cfg, base.as_str(), g.approval.ok, has(a, "--replay"), ci, today);
+    let mut notes: Vec<String> = strutil.clone_vec(&g.notes);
+    strutil.push_all(&mut notes, &r.notes);
+    r.notes = notes;
+    r.approval = g.approval;
+    emit_guard(a, &r)
+}
+
+fn emit_update(a: &Args, r: &update.UpdateResult) -> i32 / {effects.Clock} {
+    let text: String = if has(a, "--json") { report.update_json(r) } else { report.update_text(r) };
+    print_str(text.as_str());
+    r.exit_code
+}
+
+fn cmd_update(a: &Args, root: &str) -> i32 / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env, effects.Fail} {
+    let mut text: String = String.new();
+    if perform effects.Fs.read(strutil.join_slash(root, "pawl.toml").as_str(), &mut text) != 0 {
+        return emit_update(a, &update.failed(2, "no pawl.toml; run 'pawl init'"));
     }
-}
-
-fn fail_check(json_out: bool, msg: &str) -> i32 / {effects.Clock} {
-    let mut r: check.CheckReport = empty_check();
-    r.error = strutil.copy_str(msg);
-    emit_check(&r, json_out);
-    2
-}
-
-fn fail_guard(json_out: bool, msg: &str, base: &str) -> i32 / {effects.Clock} {
-    let r: guard.GuardReport = guard.GuardReport {
-        status: strutil.copy_str("error"),
-        error: strutil.copy_str(msg),
-        exit_code: 2,
-        base: strutil.copy_str(base),
-        findings: Vec.new(),
-        notes: Vec.new(),
-        config_source: String.new(),
-        approved: false,
-    };
-    emit_guard(&r, json_out);
-    2
-}
-
-fn fail_update(json_out: bool, msg: &str) -> i32 / {effects.Clock} {
-    if json_out {
-        print_str(report.update_json("error", 2, msg, "").as_str());
-    } else {
-        print_str("error: ");
-        println_str(msg);
+    let cfg: config.Config = config.parse_config(text.as_str(), root, "pawl.toml");
+    if !cfg.ok { return emit_update(a, &update.failed(2, cfg.err.as_str())); }
+    if !has(a, "--skip-preflight") {
+        let why: String = preflight.run_preflight(&cfg);
+        if why.len() > 0 { return emit_update(a, &update.failed(3, why.as_str())); }
     }
-    2
-}
-
-fn emit_check(r: &check.CheckReport, json_out: bool) / {effects.Clock} {
-    if json_out {
-        print_str(report.check_json(r).as_str());
-    } else {
-        print_str(report.check_text(r).as_str());
-    }
-}
-
-fn emit_guard(r: &guard.GuardReport, json_out: bool) / {effects.Clock} {
-    if json_out {
-        print_str(report.guard_json(r).as_str());
-    } else {
-        print_str(report.guard_text(r).as_str());
-    }
+    let today: i64 = perform effects.Clock.today_days();
+    let r: update.UpdateResult = update.run_update(&cfg, has(a, "--loosen"), value(a, "--reason").as_str(), has(a, "--allow-order-dependent"), has(a, "--ci"), today);
+    emit_update(a, &r)
 }

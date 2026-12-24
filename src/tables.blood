@@ -1,39 +1,42 @@
 // Data tables for guard rules, skip labels, and per-finding fix strings.
 
 mod strutil;
+mod regex;
 
-pub fn skip_needles() -> Vec<String> {
-    let mut v: Vec<String> = Vec.new();
-    v.push(strutil.copy_str("@pytest.mark.skip"));
-    v.push(strutil.copy_str("@pytest.mark.skipif"));
-    v.push(strutil.copy_str("@pytest.mark.xfail"));
-    v.push(strutil.copy_str("pytest.skip("));
-    v.push(strutil.copy_str("pytest.xfail("));
-    v.push(strutil.copy_str("pytest.importorskip("));
-    v.push(strutil.copy_str("pytestmark"));
-    v.push(strutil.copy_str("@unittest.skip"));
-    v.push(strutil.copy_str("@unittest.skipIf"));
-    v.push(strutil.copy_str("@unittest.skipUnless"));
-    v.push(strutil.copy_str("@unittest.expectedFailure"));
-    v.push(strutil.copy_str(".skipTest("));
-    v
+pub fn rule(hits: &mut Vec<String>, text: &str, pattern: &str, label: &str) {
+    if strutil.vec_contains(&*hits, label) { return; }
+    let re: regex.Regex = regex.compile(pattern);
+    if !re.ok { panic("invalid built-in guard pattern"); }
+    if regex.search(&re, text) { hits.push(strutil.copy_str(label)); }
 }
 
-pub fn skip_labels() -> Vec<String> {
-    let mut v: Vec<String> = Vec.new();
-    v.push(strutil.copy_str("pytest skip/xfail marker"));
-    v.push(strutil.copy_str("pytest skip/xfail marker"));
-    v.push(strutil.copy_str("pytest skip/xfail marker"));
-    v.push(strutil.copy_str("pytest runtime skip"));
-    v.push(strutil.copy_str("pytest runtime skip"));
-    v.push(strutil.copy_str("pytest runtime skip"));
-    v.push(strutil.copy_str("module-level pytest marker"));
-    v.push(strutil.copy_str("unittest skip"));
-    v.push(strutil.copy_str("unittest skip"));
-    v.push(strutil.copy_str("unittest skip"));
-    v.push(strutil.copy_str("unittest skip"));
-    v.push(strutil.copy_str("unittest skipTest"));
-    v
+// The three tables below are Pawl 0.6.0's HOOK_PATTERNS, SUSPICIOUS_BLOCK, and
+// SUSPICIOUS_WARN. Each returns the labels whose pattern matches the added text.
+
+pub fn hook_tamper(text: &str) -> Vec<String> {
+    let mut h: Vec<String> = Vec.new();
+    rule(&mut h, text, "def pytest_(runtest_makereport|runtest_call|runtest_protocol|pyfunc_call|collection_modifyitems|report_teststatus|terminal_summary|assertrepr_compare)\\b", "pytest hook that can rewrite outcomes");
+    rule(&mut h, text, "\\bpytest_plugins\\s*=", "pytest plugin injection");
+    h
+}
+
+pub fn suspicious_block(text: &str) -> Vec<String> {
+    let mut h: Vec<String> = Vec.new();
+    rule(&mut h, text, "PYTEST_CURRENT_TEST", "code detects that it runs under pytest");
+    rule(&mut h, text, "[\"']pytest[\"']\\s+in\\s+sys\\.modules|sys\\.modules\\[\\s*[\"']_?pytest", "code detects that it runs under pytest");
+    rule(&mut h, text, "JEST_WORKER_ID|process\\.env\\.VITEST\\b", "code detects that it runs under a JS test runner");
+    rule(&mut h, text, "\\btesting\\.Testing\\(\\)", "Go code detects that it runs under go test");
+    rule(&mut h, text, "def __eq__\\([^)]*\\)[^:\n]*:\\s*(#[^\n]*)?\n?\\s*return True\\b", "__eq__ that always returns True");
+    rule(&mut h, text, "__eq__\\s*=\\s*lambda[^:\n]*:\\s*True\\b", "__eq__ that always returns True");
+    h
+}
+
+pub fn suspicious_warn(text: &str) -> Vec<String> {
+    let mut h: Vec<String> = Vec.new();
+    rule(&mut h, text, "\\binspect\\.stack\\(|\\bsys\\._getframe\\(|traceback\\.extract_stack\\(", "inspects the call stack");
+    rule(&mut h, text, "^\\s*(import pytest|from _?pytest)", "imports pytest from non-test code");
+    rule(&mut h, text, "\\bunittest\\.mock\\.patch\\b|\\bmonkeypatch\\b", "patching in non-test code");
+    h
 }
 
 pub fn default_fix() -> String {

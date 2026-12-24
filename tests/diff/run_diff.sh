@@ -131,6 +131,7 @@ run_update() {
 
 echo "oracle pawl $( "$PAWL_BIN" --version ) commit $ORACLE_COMMIT"
 
+if [ -z "${ONLY_GATE_CASES:-}" ]; then
 fresh; run_check "scenario1-check"
 fresh; sed -i.bak 's/    return a - b/    return a + b/' calc/__init__.py; rm -f calc/__init__.py.bak; run_check "scenario2-check"
 fresh; printf 'import not_a_module\n' >> tests/test_more.py; run_check "scenario3-check"
@@ -504,6 +505,10 @@ if [ "$pb" -eq 0 ]; then
   echo "MISMATCH update --loosen succeeded in CI" >&2
   fail=1
 fi
+fi
+
+# shellcheck source=tests/diff/gate_cases.sh
+. "$ROOT/tests/diff/gate_cases.sh"
 
 if [ "$fail" -ne 0 ]; then
   echo "differential harness FAILED" >&2

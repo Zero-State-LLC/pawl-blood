@@ -1,0 +1,296 @@
+// Python statement scanner: definitions, their nesting, and their docstrings.
+//
+// Two layers, both explicit state machines:
+//   1. bytes -> logical statements. State: bracket depth, open string (quote,
+//      triple, raw), comment, line continuation.
+//   2. statements -> scopes. An indent stack gives each statement its parent.
+//
+// Pawl walks the real AST. This scanner agrees with it on source that parses;
+// unterminated source yields the statements seen so far.
+
+mod strutil;
+
+struct Stmt {
+    indent: i32,
+    text: String,
+}
+
+pub struct Def {
+    is_class: bool,
+    name: String,
+    qualname: String,
+    parent: i32,      // index of the enclosing Def, -1 for the module
+    direct: bool,     // directly in a module, class, or function body
+    has_doc: bool,
+    doc: String,
+}
+
+pub struct Module {
+    has_doc: bool,
+    doc: String,
+    defs: Vec<Def>,
+}
+
+fn statements(source: &str) -> Vec<Stmt> {
+    let b: Vec<u8> = strutil.to_bytes(source);
+    let n: usize = b.len();
+    let mut out: Vec<Stmt> = Vec.new();
+    let mut cur: String = String.new();
+    let mut indent: i32 = 0;
+    let mut in_stmt: bool = false;
+    let mut depth: i32 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let c: u8 = b[i];
+        if !in_stmt {
+            if c == 32 { indent = indent + 1; i = i + 1; continue; }
+            if c == 9 { indent = (indent / 8 + 1) * 8; i = i + 1; continue; }
+            if c == 12 || c == 13 { i = i + 1; continue; }
+            if c == 10 { indent = 0; i = i + 1; continue; }
+            if c != 35 { in_stmt = true; }
+        }
+        if c == 35 {
+            while i < n && b[i] != 10 { i = i + 1; }
+        } else if c == 34 || c == 39 {
+            i = copy_string_token(&b, i, &mut cur);
+        } else if c == 92 && i + 1 < n && b[i + 1] == 10 {
+            i = i + 2;
+        } else if c == 10 && depth == 0 {
+            out.push(Stmt { indent: indent, text: cur });
+            cur = String.new();
+            in_stmt = false;
+            indent = 0;
+            i = i + 1;
+        } else {
+            if c == 40 || c == 91 || c == 123 { depth = depth + 1; }
+            if (c == 41 || c == 93 || c == 125) && depth > 0 { depth = depth - 1; }
+            strutil.push_byte(&mut cur, if c == 10 || c == 13 { 32 } else { c });
+            i = i + 1;
+        }
+    }
+    if in_stmt { out.push(Stmt { indent: indent, text: cur }); }
+    out
+}
+
+fn is_triple(b: &Vec<u8>, i: usize) -> bool {
+    i + 2 < b.len() && b[i + 1] == b[i] && b[i + 2] == b[i]
+}
+
+// Copy one string token, quotes included. Returns the index after it.
+fn copy_string_token(b: &Vec<u8>, start: usize, out: &mut String) -> usize {
+    let q: u8 = b[start];
+    let triple: bool = is_triple(b, start);
+    let width: usize = if triple { 3 } else { 1 };
+    let mut i: usize = start;
+    while i < start + width {
+        strutil.push_byte(out, b[i]);
+        i = i + 1;
+    }
+    while i < b.len() {
+        let c: u8 = b[i];
+        if c == 92 && i + 1 < b.len() {
+            strutil.push_byte(out, c);
+            strutil.push_byte(out, b[i + 1]);
+            i = i + 2;
+        } else if c == q && (!triple || is_triple(b, i)) {
+            let stop: usize = i + width;
+            while i < stop {
+                strutil.push_byte(out, b[i]);
+                i = i + 1;
+            }
+            return i;
+        } else if c == 10 && !triple {
+            return i; // unterminated: the source does not parse
+        } else {
+            strutil.push_byte(out, c);
+            i = i + 1;
+        }
+    }
+    i
+}
+
+// When a statement is only string literals, put their joined value in `doc`.
+// Bytes and f-strings are not docstrings.
+fn string_value(text: &str, doc: &mut String) -> bool {
+    let b: Vec<u8> = strutil.to_bytes(text);
+    let mut i: usize = 0;
+    let mut any: bool = false;
+    while i < b.len() {
+        if b[i] == 32 || b[i] == 9 {
+            i = i + 1;
+            continue;
+        }
+        if b[i] == 59 && any { return true; }
+        let mut is_raw: bool = false;
+        if b[i] == 114 || b[i] == 82 { is_raw = true; i = i + 1; }
+        else if b[i] == 117 || b[i] == 85 { i = i + 1; }
+        if i >= b.len() || (b[i] != 34 && b[i] != 39) { return false; }
+        let mut tok: String = String.new();
+        let width: usize = if is_triple(&b, i) { 3 } else { 1 };
+        i = copy_string_token(&b, i, &mut tok);
+        if tok.len() < width * 2 { return false; }
+        let t: Vec<u8> = strutil.to_bytes(tok.as_str());
+        let mut k: usize = width;
+        while k < t.len() - width {
+            if !is_raw && t[k] == 92 && k + 1 < t.len() - width {
+                // Newlines decide which line carries the marker. Other escapes
+                // stay as written: both sides of a comparison keep them.
+                if t[k + 1] == 110 { doc.push(10 as char); }
+                else if t[k + 1] != 10 { doc.push(92 as char); strutil.push_byte(doc, t[k + 1]); }
+                k = k + 2;
+            } else {
+                strutil.push_byte(doc, t[k]);
+                k = k + 1;
+            }
+        }
+        any = true;
+    }
+    any
+}
+
+// The body that follows a header's colon on the same line, or "".
+fn inline_body(text: &str) -> String {
+    let b: Vec<u8> = strutil.to_bytes(text);
+    let mut depth: i32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c: u8 = b[i];
+        if c == 34 || c == 39 {
+            let mut skip: String = String.new();
+            i = copy_string_token(&b, i, &mut skip);
+            continue;
+        }
+        if c == 40 || c == 91 || c == 123 { depth = depth + 1; }
+        if c == 41 || c == 93 || c == 125 { depth = depth - 1; }
+        if c == 58 && depth == 0 {
+            return strutil.trim(strutil.substr(text, i + 1, b.len()).as_str());
+        }
+        i = i + 1;
+    }
+    String.new()
+}
+
+fn word(text: &str, start: usize) -> String {
+    let b = text.as_bytes();
+    let mut i: usize = start;
+    while i < b.len() && (b[i] == 32 || b[i] == 9) { i = i + 1; }
+    let mut out: String = String.new();
+    while i < b.len() {
+        let c: u8 = b[i];
+        let part: bool = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128;
+        if !part { break; }
+        strutil.push_byte(&mut out, c);
+        i = i + 1;
+    }
+    out
+}
+
+// The defined name, or "" when the statement defines nothing.
+fn defined_name(text: &str, is_class: &mut bool) -> String {
+    let head: String = word(text, 0);
+    let mut at: usize = head.len();
+    *is_class = str_eq(head.as_str(), "class");
+    if str_eq(head.as_str(), "async") {
+        let mut k: usize = at;
+        let b = text.as_bytes();
+        while k < b.len() && (b[k] == 32 || b[k] == 9) { k = k + 1; }
+        if !str_eq(word(text, k).as_str(), "def") { return String.new(); }
+        at = k + 3;
+    } else if !*is_class && !str_eq(head.as_str(), "def") {
+        return String.new();
+    }
+    word(text, at)
+}
+
+pub fn scan(source: &str) -> Module {
+    let stmts: Vec<Stmt> = statements(source);
+    let mut m: Module = Module { has_doc: false, doc: String.new(), defs: Vec.new() };
+    // Open blocks: indent of the header, and its Def index (-2 for if/for/...).
+    let mut indents: Vec<i32> = Vec.new();
+    let mut owners: Vec<i32> = Vec.new();
+    let mut i: usize = 0;
+    while i < stmts.len() {
+        let text = stmts[i].text.as_str();
+        if i == 0 { m.has_doc = string_value(text, &mut m.doc); }
+        while indents.len() > 0 && indents[indents.len() - 1] >= stmts[i].indent {
+            indents.pop();
+            owners.pop();
+        }
+        let mut is_class: bool = false;
+        let name: String = defined_name(text, &mut is_class);
+        let mut owner: i32 = 0 - 2;
+        if name.len() > 0 {
+            let mut parent: i32 = 0 - 1;
+            let mut direct: bool = true;
+            let mut k: usize = 0;
+            while k < owners.len() {
+                if owners[k] == 0 - 2 { direct = false; } else { parent = owners[k]; }
+                k = k + 1;
+            }
+            let mut qual: String = String.new();
+            if parent >= 0 {
+                qual.push_str(m.defs[parent as usize].qualname.as_str());
+                qual.push(46 as char);
+            }
+            qual.push_str(name.as_str());
+            let mut doc: String = String.new();
+            let same_line: String = inline_body(text);
+            let mut has_doc: bool = false;
+            if same_line.len() > 0 {
+                has_doc = string_value(same_line.as_str(), &mut doc);
+            } else if i + 1 < stmts.len() && stmts[i + 1].indent > stmts[i].indent {
+                has_doc = string_value(stmts[i + 1].text.as_str(), &mut doc);
+            }
+            owner = m.defs.len() as i32;
+            m.defs.push(Def {
+                is_class: is_class, name: name, qualname: qual, parent: parent,
+                direct: direct, has_doc: has_doc, doc: doc,
+            });
+        }
+        indents.push(stmts[i].indent);
+        owners.push(owner);
+        i = i + 1;
+    }
+    m
+}
+
+// Test functions and classes defined twice in one module or class body: the
+// first is never run. Function bodies are not searched, as in Pawl.
+pub fn shadowed_tests(source: &str) -> Vec<String> {
+    let m: Module = scan(source);
+    // Definitions that count, keyed by scope and name. A def's parent comes
+    // before it, so `reachable` is known when it is needed.
+    let mut reachable: Vec<bool> = Vec.new();
+    let mut keys: Vec<String> = Vec.new();
+    let mut which: Vec<usize> = Vec.new();
+    let mut i: usize = 0;
+    while i < m.defs.len() {
+        let up: i32 = m.defs[i].parent;
+        let open: bool = m.defs[i].direct && (up < 0 || reachable[up as usize]);
+        if open && (m.defs[i].is_class || strutil.starts_with(m.defs[i].name.as_str(), "test")) {
+            keys.push(strutil.cat(strutil.i64_to_string(up as i64).as_str(), " ", m.defs[i].name.as_str()));
+            which.push(i);
+        }
+        reachable.push(open && m.defs[i].is_class);
+        i = i + 1;
+    }
+    let order: Vec<usize> = strutil.sort_order(&keys);
+    let mut repeat: Vec<bool> = Vec.new();
+    i = 0;
+    while i < keys.len() {
+        repeat.push(false);
+        i = i + 1;
+    }
+    i = 1;
+    while i < order.len() {
+        if str_eq(keys[order[i]].as_str(), keys[order[i - 1]].as_str()) { repeat[order[i]] = true; }
+        i = i + 1;
+    }
+    let mut out: Vec<String> = Vec.new();
+    i = 0;
+    while i < keys.len() {
+        if repeat[i] { out.push(strutil.copy_string(&m.defs[which[i]].qualname)); }
+        i = i + 1;
+    }
+    out
+}

@@ -16,7 +16,7 @@ fn plugin_source() -> String {
     strutil.copy_str("import os\nimport random\n\ndef pytest_collection_modifyitems(session, config, items):\n    mode = os.environ.get(\"PAWL_TEST_ORDER\", \"\")\n    if mode == \"reverse\":\n        items.reverse()\n    elif mode.startswith(\"random:\"):\n        random.Random(int(mode.split(\":\", 1)[1])).shuffle(items)\n")
 }
 
-fn outcome_of(run: &SuiteRun, id: &str) -> String {
+pub fn outcome_of(run: &SuiteRun, id: &str) -> String {
     let mut i: usize = 0;
     while i < run.ids.len() {
         if str_eq(run.ids[i].as_str(), id) {
@@ -25,6 +25,24 @@ fn outcome_of(run: &SuiteRun, id: &str) -> String {
         i = i + 1;
     }
     String.new()
+}
+
+// Test IDs with one outcome, sorted.
+pub fn ids_with(run: &SuiteRun, outcome: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < run.ids.len() {
+        if str_eq(run.outcomes[i].as_str(), outcome) { out.push(strutil.copy_string(&run.ids[i])); }
+        i = i + 1;
+    }
+    strutil.sort_strings(&mut out);
+    out
+}
+
+pub fn order_label(index: i32) -> String {
+    if index == 0 { return strutil.copy_str("default"); }
+    if index == 1 { return strutil.copy_str("reverse"); }
+    strutil.cat("random:", strutil.i64_to_string(index as i64).as_str(), "")
 }
 
 pub fn run_pytest(
@@ -155,7 +173,7 @@ pub fn run_pytest(
     }
     result.ids = parsed.ids;
     result.outcomes = parsed.outcomes;
-    let failing: i32 = junit.failing_count_ids(&result.outcomes);
+    let failing: i32 = (ids_with(&result, "failed").len() as i32);
     if code == 5 && result.ids.len() > 0 {
         result.ok = false;
         result.err = strutil.copy_str("pytest exited 5 (no tests collected) but the report lists test cases");

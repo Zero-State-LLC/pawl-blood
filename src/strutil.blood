@@ -1,46 +1,43 @@
 // Byte-oriented string helpers. No effects.
 
 pub fn copy_str(s: &str) -> String {
-    let bytes = s.as_bytes();
     let mut out: String = String.new();
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        out.push(bytes[i] as char);
-        i = i + 1;
-    }
+    out.push_str(s);
     out
+}
+
+// Append one raw byte. String.push takes a char and stores its UTF-8 encoding,
+// so pushing the bytes of non-ASCII text through it corrupts the text. Here a
+// placeholder is appended and overwritten in the buffer. This relies on the
+// pinned runtime's String header, whose first word is the data pointer
+// (rt_string.blood STR_DATA_OFF); test_raw_bytes fails if that changes.
+pub fn push_byte(out: &mut String, b: u8) {
+    if b < 128 {
+        out.push(b as char);
+        return;
+    }
+    out.push(63 as char);
+    let last: usize = out.len() - 1;
+    let header: *mut String = out as *mut String;
+    let at: usize = @unsafe { header as usize };
+    let data: usize = @unsafe { *(at as *mut usize) };
+    @unsafe { *((data + last) as *mut u8) = b; }
 }
 
 pub fn copy_string(s: &String) -> String {
     copy_str(s.as_str())
 }
 
-pub fn eq(a: &str, b: &str) -> bool {
-    str_eq(a, b)
-}
-
-pub fn eq_string(a: &String, b: &str) -> bool {
-    str_eq(a.as_str(), b)
-}
-
 pub fn is_space(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 13
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+pub fn is_word(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
 }
 
 pub fn is_digit(b: u8) -> bool {
     b >= 48 && b <= 57
-}
-
-pub fn is_blank(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        if !is_space(bytes[i]) {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
 }
 
 pub fn trim(text: &str) -> String {
@@ -63,7 +60,7 @@ pub fn substr(text: &str, start: usize, end: usize) -> String {
     let stop: usize = if end > bytes.len() { bytes.len() } else { end };
     let mut i: usize = start;
     while i < stop {
-        out.push(bytes[i] as char);
+        push_byte(&mut out, bytes[i]);
         i = i + 1;
     }
     out
@@ -222,9 +219,9 @@ pub fn replace_char(text: &str, from: u8, to: u8) -> String {
     let mut i: usize = 0;
     while i < bytes.len() {
         if bytes[i] == from {
-            out.push(to as char);
+            push_byte(&mut out, to);
         } else {
-            out.push(bytes[i] as char);
+            push_byte(&mut out, bytes[i]);
         }
         i = i + 1;
     }
@@ -250,31 +247,6 @@ pub fn parse_i64(text: &str) -> i64 {
     if neg { 0 - n } else { n }
 }
 
-pub fn parse_f64(text: &str) -> f64 {
-    let bytes = text.as_bytes();
-    let mut i: usize = 0;
-    let mut neg: bool = false;
-    if bytes.len() > 0 && bytes[0] == 45 {
-        neg = true;
-        i = 1;
-    }
-    let mut n: f64 = 0.0;
-    while i < bytes.len() && is_digit(bytes[i]) {
-        n = n * 10.0 + ((bytes[i] - 48) as f64);
-        i = i + 1;
-    }
-    if i < bytes.len() && bytes[i] == 46 {
-        i = i + 1;
-        let mut place: f64 = 0.1;
-        while i < bytes.len() && is_digit(bytes[i]) {
-            n = n + ((bytes[i] - 48) as f64) * place;
-            place = place * 0.1;
-            i = i + 1;
-        }
-    }
-    if neg { 0.0 - n } else { n }
-}
-
 pub fn i64_to_string(n: i64) -> String {
     if n == 0 {
         return copy_str("0");
@@ -297,7 +269,7 @@ pub fn i64_to_string(n: i64) -> String {
     let mut i: usize = digits.len();
     while i > 0 {
         i = i - 1;
-        out.push(digits[i] as char);
+        push_byte(&mut out, digits[i]);
     }
     out
 }
@@ -319,7 +291,7 @@ pub fn f64_to_g(n: f64) -> String {
     while k < 6 {
         frac = frac * 10.0;
         let d: i32 = frac as i32;
-        out.push(((d as u8) + 48) as char);
+        push_byte(&mut out, ((d as u8) + 48));
         frac = frac - (d as f64);
         k = k + 1;
     }
@@ -346,10 +318,10 @@ pub fn json_escape(s: &str) -> String {
             out.push_str("\\u00");
             let hi: u8 = b / 16;
             let lo: u8 = b % 16;
-            out.push(hex_digit(hi) as char);
-            out.push(hex_digit(lo) as char);
+            push_byte(&mut out, hex_digit(hi));
+            push_byte(&mut out, hex_digit(lo));
         } else {
-            out.push(b as char);
+            push_byte(&mut out, b);
         }
         i = i + 1;
     }
@@ -371,27 +343,52 @@ pub fn vec_contains(items: &Vec<String>, needle: &str) -> bool {
     false
 }
 
-pub fn sort_strings(items: &mut Vec<String>) {
+// Indices of `items` in sorted order. Stable merge sort: equal items keep
+// their original order.
+pub fn sort_order(items: &Vec<String>) -> Vec<usize> {
     let n: usize = items.len();
-    if n < 2 {
-        return;
-    }
-    let mut i: usize = 1;
+    let mut from: Vec<usize> = Vec.new();
+    let mut i: usize = 0;
     while i < n {
-        let mut j: usize = i;
-        while j > 0 {
-            if str_lt(items[j].as_str(), items[j - 1].as_str()) {
-                let a: String = copy_string(&items[j]);
-                let b: String = copy_string(&items[j - 1]);
-                items[j] = b;
-                items[j - 1] = a;
-                j = j - 1;
-            } else {
-                break;
-            }
-        }
+        from.push(i);
         i = i + 1;
     }
+    let mut width: usize = 1;
+    while width < n {
+        let mut to: Vec<usize> = Vec.new();
+        let mut lo: usize = 0;
+        while lo < n {
+            let mid: usize = if lo + width < n { lo + width } else { n };
+            let hi: usize = if mid + width < n { mid + width } else { n };
+            let mut a: usize = lo;
+            let mut b: usize = mid;
+            while a < mid || b < hi {
+                let right: bool = b < hi && (a >= mid || str_lt(items[from[b]].as_str(), items[from[a]].as_str()));
+                if right {
+                    to.push(from[b]);
+                    b = b + 1;
+                } else {
+                    to.push(from[a]);
+                    a = a + 1;
+                }
+            }
+            lo = hi;
+        }
+        from = to;
+        width = width * 2;
+    }
+    from
+}
+
+pub fn sort_strings(items: &mut Vec<String>) {
+    let order: Vec<usize> = sort_order(&*items);
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < order.len() {
+        out.push(copy_string(&items[order[i]]));
+        i = i + 1;
+    }
+    *items = out;
 }
 
 pub fn str_lt(a: &str, b: &str) -> bool {
@@ -411,9 +408,141 @@ pub fn str_lt(a: &str, b: &str) -> bool {
     aa.len() < bb.len()
 }
 
-pub fn strip_prefix_slash(path: &str) -> String {
-    if starts_with(path, "./") {
-        return substr(path, 2, path.as_bytes().len());
+pub fn parse_f64(text: &str) -> f64 {
+    let bytes = text.as_bytes();
+    let mut i: usize = 0;
+    let neg: bool = bytes.len() > 0 && bytes[0] == 45;
+    if bytes.len() > 0 && (bytes[0] == 45 || bytes[0] == 43) {
+        i = 1;
     }
-    copy_str(path)
+    // Digits accumulate as an integer and the decimal exponent is applied
+    // once, so 0.3 parses to the nearest double instead of drifting.
+    let mut n: f64 = 0.0;
+    let mut exp: i64 = 0;
+    let mut seen_dot: bool = false;
+    while i < bytes.len() && (is_digit(bytes[i]) || (bytes[i] == 46 && !seen_dot)) {
+        if bytes[i] == 46 {
+            seen_dot = true;
+        } else {
+            n = n * 10.0 + ((bytes[i] - 48) as f64);
+            if seen_dot { exp = exp - 1; }
+        }
+        i = i + 1;
+    }
+    if i < bytes.len() && (bytes[i] == 101 || bytes[i] == 69) {
+        let start: usize = if i + 1 < bytes.len() && bytes[i + 1] == 43 { i + 2 } else { i + 1 };
+        exp = exp + parse_i64(substr(text, start, bytes.len()).as_str());
+    }
+    let mut scale: f64 = 1.0;
+    let mut k: i64 = if exp < 0 { 0 - exp } else { exp };
+    if k > 400 { k = 400; }
+    while k > 0 {
+        scale = scale * 10.0;
+        k = k - 1;
+    }
+    n = if exp < 0 { n / scale } else { n * scale };
+    if neg { 0.0 - n } else { n }
+}
+
+// True for what Python's float() accepts here: [+-]digits[.digits][e[+-]digits].
+pub fn is_number(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i: usize = 0;
+    if i < b.len() && (b[i] == 45 || b[i] == 43) { i = i + 1; }
+    let mut digits: i32 = 0;
+    let mut dots: i32 = 0;
+    while i < b.len() && (is_digit(b[i]) || (b[i] == 46 && dots == 0)) {
+        if b[i] == 46 { dots = 1; } else { digits = digits + 1; }
+        i = i + 1;
+    }
+    if digits == 0 { return false; }
+    if i < b.len() && (b[i] == 101 || b[i] == 69) {
+        i = i + 1;
+        if i < b.len() && (b[i] == 45 || b[i] == 43) { i = i + 1; }
+        let first: usize = i;
+        while i < b.len() && is_digit(b[i]) { i = i + 1; }
+        if i == first { return false; }
+    }
+    i == b.len()
+}
+
+pub fn to_bytes(text: &str) -> Vec<u8> {
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec.new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn hex_value(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { (b - 48) as i32 }
+    else if b >= 97 && b <= 102 { (b - 87) as i32 }
+    else if b >= 65 && b <= 70 { (b - 55) as i32 }
+    else { 0 - 1 }
+}
+
+
+pub fn push_utf8(out: &mut String, code: i32) {
+    if code < 128 {
+        push_byte(out, (code) as u8);
+    } else if code < 2048 {
+        push_byte(out, (192 + code / 64) as u8);
+        push_byte(out, (128 + code % 64) as u8);
+    } else if code < 65536 {
+        push_byte(out, (224 + code / 4096) as u8);
+        push_byte(out, (128 + code / 64 % 64) as u8);
+        push_byte(out, (128 + code % 64) as u8);
+    } else {
+        push_byte(out, (240 + code / 262144) as u8);
+        push_byte(out, (128 + code / 4096 % 64) as u8);
+        push_byte(out, (128 + code / 64 % 64) as u8);
+        push_byte(out, (128 + code % 64) as u8);
+    }
+}
+
+pub fn clone_vec(v: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new();
+    push_all(&mut out, v);
+    out
+}
+
+pub fn push_all(out: &mut Vec<String>, more: &Vec<String>) {
+    let mut i: usize = 0;
+    while i < more.len() {
+        out.push(copy_string(&more[i]));
+        i = i + 1;
+    }
+}
+
+// Items of `a` that are not in `b`, in the order of `a`.
+pub fn minus(a: &Vec<String>, b: &Vec<String>) -> Vec<String> {
+    let order: Vec<usize> = sort_order(b);
+    let mut out: Vec<String> = Vec.new();
+    let mut i: usize = 0;
+    while i < a.len() {
+        let want = a[i].as_str();
+        let mut lo: usize = 0;
+        let mut hi: usize = order.len();
+        while lo < hi {
+            let mid: usize = (lo + hi) / 2;
+            if str_lt(b[order[mid]].as_str(), want) { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo >= order.len() || !str_eq(b[order[lo]].as_str(), want) { out.push(copy_string(&a[i])); }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn intersect(a: &Vec<String>, b: &Vec<String>) -> Vec<String> {
+    minus(a, &minus(a, b))
+}
+
+pub fn cat(a: &str, b: &str, c: &str) -> String {
+    let mut out: String = copy_str(a);
+    out.push_str(b);
+    out.push_str(c);
+    out
 }

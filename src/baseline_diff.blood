@@ -1,0 +1,214 @@
+// Classify a baseline change. Default deny: every field Pawl reads is
+// compared, and any change that is not a recognized tightening is loosening.
+
+mod strutil;
+mod baseline;
+mod gitutil;
+mod effects;
+
+pub struct Change {
+    loosened: Vec<String>,
+    tightened: Vec<String>,
+}
+
+fn grew(from: &Vec<String>, to: &Vec<String>) -> bool {
+    strutil.minus(to, from).len() > 0
+}
+
+fn note(out: &mut Vec<String>, name: &str, what: &str) {
+    out.push(strutil.cat(name, ": ", what));
+}
+
+fn moved(what: &str, from: &str, to: &str) -> String {
+    let mut m: String = strutil.cat(what, from, " -> ");
+    m.push_str(to);
+    m
+}
+
+fn suite_change(p: &baseline.SuiteBase, c: &baseline.SuiteBase, ch: &mut Change) {
+    let name = p.name.as_str();
+    if grew(&p.failing_ids, &c.failing_ids) { note(&mut ch.loosened, name, "failing IDs added"); }
+    if grew(&c.failing_ids, &p.failing_ids) { note(&mut ch.tightened, name, "failing IDs removed"); }
+    if c.collected < p.collected {
+        let was: String = strutil.i64_to_string(p.collected as i64);
+        let now: String = strutil.i64_to_string(c.collected as i64);
+        note(&mut ch.loosened, name, moved("collected floor lowered ", was.as_str(), now.as_str()).as_str());
+    }
+    if grew(&c.collected_ids, &p.collected_ids) { note(&mut ch.loosened, name, "collected IDs removed"); }
+    if grew(&p.skipped_ids, &strutil.intersect(&c.skipped_ids, &p.collected_ids)) { note(&mut ch.loosened, name, "skipped IDs added"); }
+    if str_eq(p.identity.as_str(), "ids") && !str_eq(c.identity.as_str(), "ids") { note(&mut ch.loosened, name, "identity weakened to count"); }
+    if grew(&p.order_dependent, &c.order_dependent) { note(&mut ch.loosened, name, "order-dependent IDs added"); }
+    if c.confirmed_orders < p.confirmed_orders {
+        let was: String = strutil.i64_to_string(p.confirmed_orders as i64);
+        let now: String = strutil.i64_to_string(c.confirmed_orders as i64);
+        note(&mut ch.loosened, name, moved("confirmed_orders lowered ", was.as_str(), now.as_str()).as_str());
+    }
+}
+
+fn metric_change(p: &baseline.MetricBase, c: &baseline.MetricBase, ch: &mut Change) {
+    let name = p.name.as_str();
+    let was: String = strutil.f64_to_g(p.value);
+    let now: String = strutil.f64_to_g(c.value);
+    let worse: bool = if str_eq(p.direction.as_str(), "down") { c.value > p.value } else { c.value < p.value };
+    if !str_eq(p.direction.as_str(), c.direction.as_str()) {
+        note(&mut ch.loosened, name, "direction changed");
+    } else if worse {
+        note(&mut ch.loosened, name, moved("", was.as_str(), now.as_str()).as_str());
+    } else if c.value != p.value {
+        note(&mut ch.tightened, name, moved("", was.as_str(), now.as_str()).as_str());
+    }
+    if !str_eq(p.extra.as_str(), c.extra.as_str()) { note(&mut ch.loosened, name, "unrecognized metric fields changed"); }
+}
+
+fn find_quarantine(b: &baseline.Baseline, q: &baseline.Quarantine) -> i32 {
+    let mut i: usize = 0;
+    while i < b.quarantine.len() {
+        if str_eq(b.quarantine[i].suite.as_str(), q.suite.as_str()) && str_eq(b.quarantine[i].test_id.as_str(), q.test_id.as_str()) {
+            return i as i32;
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+// Entries are compared whole: a longer expiry or a new reason is a new excuse.
+fn quarantine_change(old: &baseline.Baseline, new: &baseline.Baseline, ch: &mut Change) {
+    let mut i: usize = 0;
+    while i < new.quarantine.len() {
+        let id = new.quarantine[i].test_id.as_str();
+        let until = new.quarantine[i].expires.as_str();
+        let k: i32 = find_quarantine(old, &new.quarantine[i]);
+        if k < 0 {
+            ch.loosened.push(moved("quarantine added: ", id, until));
+        } else {
+            let same_reason: bool = str_eq(old.quarantine[k as usize].reason.as_str(), new.quarantine[i].reason.as_str());
+            let same_expiry: bool = str_eq(old.quarantine[k as usize].expires.as_str(), until);
+            if same_reason && strutil.str_lt(until, old.quarantine[k as usize].expires.as_str()) {
+                ch.tightened.push(moved("quarantine shortened: ", id, until));
+            } else if !same_reason || !same_expiry {
+                ch.loosened.push(moved("quarantine changed: ", id, until));
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < old.quarantine.len() {
+        if find_quarantine(new, &old.quarantine[i]) < 0 {
+            ch.tightened.push(strutil.cat("quarantine removed: ", old.quarantine[i].test_id.as_str(), ""));
+        }
+        i = i + 1;
+    }
+}
+
+pub fn classify(has_base: bool, base_text: &str, has_head: bool, head_text: &str) -> Change {
+    let mut ch: Change = Change { loosened: Vec.new(), tightened: Vec.new() };
+    if !has_head {
+        ch.loosened.push(strutil.copy_str("baseline file deleted"));
+        return ch;
+    }
+    if !has_base {
+        ch.tightened.push(strutil.copy_str("baseline file added"));
+        return ch;
+    }
+    let old: baseline.Baseline = baseline.parse_baseline(base_text, "base baseline");
+    let new: baseline.Baseline = baseline.parse_baseline(head_text, "head baseline");
+    if !old.ok || !new.ok {
+        ch.loosened.push(strutil.cat("baseline unreadable: ", old.err.as_str(), new.err.as_str()));
+        return ch;
+    }
+    let mut i: usize = 0;
+    while i < old.suites.len() {
+        let k: i32 = baseline.find_suite(&new, old.suites[i].name.as_str());
+        if k < 0 { note(&mut ch.loosened, old.suites[i].name.as_str(), "suite removed from baseline"); }
+        else { suite_change(&old.suites[i], &new.suites[k as usize], &mut ch); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < new.suites.len() {
+        if baseline.find_suite(&old, new.suites[i].name.as_str()) < 0 { note(&mut ch.tightened, new.suites[i].name.as_str(), "suite added"); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < old.metrics.len() {
+        let k: i32 = baseline.find_metric(&new, old.metrics[i].name.as_str());
+        if k < 0 { note(&mut ch.loosened, old.metrics[i].name.as_str(), "metric removed from baseline"); }
+        else { metric_change(&old.metrics[i], &new.metrics[k as usize], &mut ch); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < new.metrics.len() {
+        if baseline.find_metric(&old, new.metrics[i].name.as_str()) < 0 { note(&mut ch.tightened, new.metrics[i].name.as_str(), "metric added"); }
+        i = i + 1;
+    }
+    quarantine_change(&old, &new, &mut ch);
+    ch
+}
+
+fn reason_line(line: &str) -> bool {
+    if !strutil.starts_with(line, "- Reason:") { return false; }
+    let b = line.as_bytes();
+    b.len() > 9 && (b[9] == 32 || b[9] == 9) && strutil.trim(strutil.substr(line, 9, b.len()).as_str()).len() > 0
+}
+
+fn loosened_entry(line: &str) -> bool {
+    if strutil.starts_with(line, "## ") { return strutil.contains(line, "(LOOSENED)"); }
+    let b = line.as_bytes();
+    strutil.starts_with(line, "- LOOSENED") && (b.len() == 10 || !strutil.is_word(b[10]))
+}
+
+pub fn added_debt_has_loosen_reason(added: &Vec<String>) -> bool {
+    let mut has_reason: bool = false;
+    let mut has_entry: bool = false;
+    let mut i: usize = 0;
+    while i < added.len() {
+        if reason_line(added[i].as_str()) { has_reason = true; }
+        if loosened_entry(added[i].as_str()) { has_entry = true; }
+        i = i + 1;
+    }
+    has_reason && has_entry
+}
+
+// Head lines beyond those the base has, counting repeats: the same reason
+// written again for a second loosening is a new line.
+fn new_lines(base: &str, head: &str) -> Vec<String> {
+    let old: Vec<String> = strutil.split_lines(base);
+    let now: Vec<String> = strutil.split_lines(head);
+    let mut used: Vec<bool> = Vec.new();
+    let mut i: usize = 0;
+    while i < old.len() {
+        used.push(false);
+        i = i + 1;
+    }
+    let mut out: Vec<String> = Vec.new();
+    i = 0;
+    while i < now.len() {
+        let mut hit: bool = false;
+        let mut k: usize = 0;
+        while !hit && k < old.len() {
+            if !used[k] && str_eq(old[k].as_str(), now[i].as_str()) {
+                used[k] = true;
+                hit = true;
+            }
+            k = k + 1;
+        }
+        if !hit { out.push(strutil.copy_string(&now[i])); }
+        i = i + 1;
+    }
+    out
+}
+
+// True when the worktree baseline is looser than the merge base's and the debt
+// log records no reason for it.
+pub fn loosening_lacks_reason(root: &str, mb: &str, pre: &str, baseline_rel: &str, debt_rel: &str) -> bool / {effects.Fs, effects.Git} {
+    let mut base_bl: String = String.new();
+    let has_base: bool = gitutil.show(root, mb, strutil.cat(pre, baseline_rel, "").as_str(), &mut base_bl);
+    let mut head_bl: String = String.new();
+    let has_head: bool = perform effects.Fs.read(strutil.join_slash(root, baseline_rel).as_str(), &mut head_bl) == 0;
+    let ch: Change = classify(has_base, base_bl.as_str(), has_head, head_bl.as_str());
+    if ch.loosened.len() == 0 { return false; }
+    let mut base_debt: String = String.new();
+    if !gitutil.show(root, mb, strutil.cat(pre, debt_rel, "").as_str(), &mut base_debt) { base_debt = String.new(); }
+    let mut head_debt: String = String.new();
+    perform effects.Fs.read(strutil.join_slash(root, debt_rel).as_str(), &mut head_debt);
+    !added_debt_has_loosen_reason(&new_lines(base_debt.as_str(), head_debt.as_str()))
+}

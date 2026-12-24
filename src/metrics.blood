@@ -1,19 +1,79 @@
+// Numeric metrics. Fails closed: a value that was not measured is an error with
+// a reason, never a number that could compare as an improvement.
+
 mod strutil;
-mod regex_lite;
+mod regex;
+mod json;
+mod config;
 mod effects;
 
-pub fn measure(command: &Vec<String>, cwd: &str, timeout: i32, extract: &str, name: &str) -> f64 / {effects.Proc} {
+pub struct Reading {
+    ok: bool,
+    err: String,
+    value: f64,
+}
+
+fn failed(name: &str, why: &str) -> Reading {
+    Reading { ok: false, err: strutil.cat("metric ", name, strutil.cat(": ", why, "").as_str()), value: 0.0 }
+}
+
+fn reading(value: f64) -> Reading {
+    Reading { ok: true, err: String.new(), value: value }
+}
+
+pub fn measure(m: &config.MetricCfg, root: &str) -> Reading / {effects.Proc} {
     let mut out: String = String.new();
     let mut err: String = String.new();
     let empty: Vec<String> = Vec.new();
-    let code: i32 = perform effects.Proc.run(command, cwd, timeout, &empty, &mut out, &mut err);
-    if code != 0 {
-        return 0.0 - 1.0;
+    let cwd: String = if str_eq(m.cwd.as_str(), ".") { strutil.copy_str(root) } else { strutil.join_slash(root, m.cwd.as_str()) };
+    let code: i32 = perform effects.Proc.run(&m.command, cwd.as_str(), m.timeout, &empty, &mut out, &mut err);
+    let mut allowed: bool = false;
+    let mut i: usize = 0;
+    while i < m.ok_exit_codes.len() {
+        if m.ok_exit_codes[i] == code { allowed = true; }
+        i = i + 1;
     }
-    extract_value(extract, out.as_str(), err.as_str())
+    if !allowed {
+        return failed(m.name.as_str(), strutil.cat("command exited ", strutil.i64_to_string(code as i64).as_str(), "; the metric was not measured").as_str());
+    }
+    extract_value(m.extract.as_str(), out.as_str(), err.as_str(), m.name.as_str())
 }
 
-pub fn extract_value(extract: &str, stdout: &str, stderr: &str) -> f64 {
+fn is_index(key: &str) -> bool {
+    let b = key.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if !strutil.is_digit(b[i]) { return false; }
+        i = i + 1;
+    }
+    b.len() > 0 && b.len() < 9
+}
+
+fn json_value(path: &str, stdout: &str, name: &str) -> Reading {
+    let doc: json.JsonDoc = json.parse(stdout);
+    if !doc.ok { return failed(name, "output is not JSON"); }
+    let keys: Vec<String> = strutil.split_char(path, 46);
+    let mut at: i32 = doc.root;
+    let mut i: usize = 0;
+    while i < keys.len() {
+        let key = keys[i].as_str();
+        if json.kind_of(&doc, at) == 4 && str_eq(key, "length()") && i + 1 == keys.len() {
+            return reading(json.count_of(&doc, at) as f64);
+        }
+        if json.kind_of(&doc, at) == 4 && is_index(key) && (strutil.parse_i64(key) as i32) < json.count_of(&doc, at) {
+            at = json.child_at(&doc, at, strutil.parse_i64(key) as i32);
+        } else {
+            at = json.object_get(&doc, at, key);
+        }
+        if at < 0 { return failed(name, strutil.cat("JSON path ", path, " not found").as_str()); }
+        i = i + 1;
+    }
+    if json.kind_of(&doc, at) != 2 { return failed(name, "JSON value is not a number"); }
+    reading(json.as_f64(&doc, at))
+}
+
+pub fn extract_value(extract: &str, stdout: &str, stderr: &str, name: &str) -> Reading {
+    let end: usize = extract.as_bytes().len();
     if str_eq(extract, "count-lines") {
         let lines: Vec<String> = strutil.split_lines(stdout);
         let mut n: i32 = 0;
@@ -22,16 +82,23 @@ pub fn extract_value(extract: &str, stdout: &str, stderr: &str) -> f64 {
             if strutil.trim(lines[i].as_str()).len() > 0 { n = n + 1; }
             i = i + 1;
         }
-        return n as f64;
+        return reading(n as f64);
     }
-    if strutil.starts_with(extract, "count-regex:") {
-        let pat: String = strutil.substr(extract, 12, extract.as_bytes().len());
-        let mut text: String = strutil.copy_str(stdout);
-        text.push(10 as char);
-        text.push_str(stderr);
-        return regex_lite.count_lines(pat.as_str(), text.as_str()) as f64;
+    if strutil.starts_with(extract, "json:") {
+        return json_value(strutil.substr(extract, 5, end).as_str(), stdout, name);
     }
-    0.0
+    let count: bool = strutil.starts_with(extract, "count-regex:");
+    let pattern: String = strutil.substr(extract, if count { 12 } else { 6 }, end);
+    let re: regex.Regex = regex.compile(pattern.as_str());
+    if !re.ok { return failed(name, re.err.as_str()); }
+    let text: String = strutil.cat(stdout, "\n", stderr);
+    let mut last: String = String.new();
+    let n: i32 = regex.find_all(&re, text.as_str(), &mut last);
+    if count { return reading(n as f64); }
+    if n == 0 { return failed(name, "pattern matched nothing"); }
+    let value: String = strutil.trim(last.as_str());
+    if !strutil.is_number(value.as_str()) { return failed(name, "the matched text is not a number"); }
+    reading(strutil.parse_f64(value.as_str()))
 }
 
 pub fn metric_delta(direction: &str, value: f64, baseline: f64, tolerance: f64) -> i32 {

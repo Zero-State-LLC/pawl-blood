@@ -3,7 +3,7 @@
 mod strutil;
 mod json;
 mod toml_lite;
-mod glob;
+mod regex;
 
 pub struct SuiteCfg {
     name: String,
@@ -24,6 +24,7 @@ pub struct MetricCfg {
     extract: String,
     timeout: i32,
     ci_only: bool,
+    ok_exit_codes: Vec<i32>,
     cwd: String,
     tolerance: f64,
 }
@@ -45,6 +46,7 @@ pub struct Config {
     metrics: Vec<MetricCfg>,
     preflight_python: String,
     preflight_imports: Vec<ImportCheck>,
+    preflight_commands: Vec<String>,   // one string per command, words joined by 0x1f
     protected: Vec<String>,
     contracts: Vec<String>,
     tests: Vec<String>,
@@ -54,6 +56,8 @@ pub struct Config {
     refuse_pr_author: bool,
     fail_on_suspicious: bool,
 }
+
+pub fn default_label() -> String { strutil.copy_str("pawl-approved") }
 
 pub fn default_protected() -> Vec<String> {
     let mut v: Vec<String> = Vec.new();
@@ -136,65 +140,172 @@ fn keys_ok(doc: &json.JsonDoc, id: i32, allowed: &Vec<String>, where_: &str, c: 
     }
 }
 
-fn str_list_from(doc: &json.JsonDoc, id: i32) -> Vec<String> {
-    json.string_list(doc, id)
+fn wrong(c: &mut Config, where_: &str, key: &str, want: &str) {
+    let mut m: String = strutil.cat(where_, ": '", key);
+    m.push_str("' must be ");
+    m.push_str(want);
+    fail_cfg(c, m.as_str());
+}
+
+// Every reader below fails the config on a wrong type. A setting that is
+// silently replaced by its default is a gate that is not the one configured.
+
+fn str_list(doc: &json.JsonDoc, obj: i32, key: &str, c: &mut Config, where_: &str, out: &mut Vec<String>) {
+    let id: i32 = json.object_get(doc, obj, key);
+    if id < 0 { return; }
+    if !json.is_string_list(doc, id) { wrong(c, where_, key, "a list of strings"); return; }
+    strutil.push_all(out, &json.string_list(doc, id));
+}
+
+// Split a command string like Python's shlex.split (POSIX rules).
+fn split_command(text: &str, out: &mut Vec<String>) -> bool {
+    let b = text.as_bytes();
+    let mut cur: String = String.new();
+    let mut in_word: bool = false;
+    let mut quote: u8 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let ch: u8 = b[i];
+        if quote != 0 {
+            if ch == quote {
+                quote = 0;
+            } else if ch == 92 && quote == 34 && i + 1 < b.len() && (b[i + 1] == 34 || b[i + 1] == 92) {
+                i = i + 1;
+                strutil.push_byte(&mut cur, b[i]);
+            } else {
+                strutil.push_byte(&mut cur, ch);
+            }
+        } else if ch == 34 || ch == 39 {
+            quote = ch;
+            in_word = true;
+        } else if ch == 92 {
+            i = i + 1;
+            if i >= b.len() { return false; }
+            strutil.push_byte(&mut cur, b[i]);
+            in_word = true;
+        } else if strutil.is_space(ch) {
+            if in_word { out.push(cur); cur = String.new(); }
+            in_word = false;
+        } else {
+            strutil.push_byte(&mut cur, ch);
+            in_word = true;
+        }
+        i = i + 1;
+    }
+    if in_word { out.push(cur); }
+    quote == 0
 }
 
 fn command_from(doc: &json.JsonDoc, id: i32, c: &mut Config, where_: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec.new();
-    if id < 0 {
-        fail_cfg(c, "command is required");
-        return out;
-    }
     if json.kind_of(doc, id) == 3 {
-        // string command: split on spaces (no shell quoting beyond simple split)
-        let text: String = json.text_of(doc, id);
-        let parts: Vec<String> = strutil.split_char(text.as_str(), 32);
-        let mut i: usize = 0;
-        while i < parts.len() {
-            if parts[i].len() > 0 {
-                out.push(strutil.copy_string(&parts[i]));
-            }
-            i = i + 1;
-        }
-    } else if json.kind_of(doc, id) == 4 && json.is_string_list(doc, id) {
+        if !split_command(json.text_of(doc, id).as_str(), &mut out) { wrong(c, where_, "command", "closed quotes"); }
+    } else if id >= 0 && json.is_string_list(doc, id) {
         out = json.string_list(doc, id);
     } else {
-        let mut m: String = strutil.copy_str(where_);
-        m.push_str(": command must be a string or a list of strings");
-        fail_cfg(c, m.as_str());
+        wrong(c, where_, "command", "a string or a list of strings");
     }
-    if out.len() == 0 {
-        fail_cfg(c, "command is empty");
-    }
+    if out.len() == 0 { wrong(c, where_, "command", "non-empty"); }
     out
 }
 
-fn bool_field(doc: &json.JsonDoc, obj: i32, key: &str, default: bool) -> bool {
+fn bool_field(doc: &json.JsonDoc, obj: i32, key: &str, default: bool, c: &mut Config, where_: &str) -> bool {
     let id: i32 = json.object_get(doc, obj, key);
     if id < 0 { return default; }
-    if json.kind_of(doc, id) == 1 {
-        return json.flag_of(doc, id) != 0;
-    }
-    default
+    if json.kind_of(doc, id) != 1 { wrong(c, where_, key, "true or false"); }
+    json.flag_of(doc, id) != 0
 }
 
-fn int_field(doc: &json.JsonDoc, obj: i32, key: &str, default: i32) -> i32 {
+fn is_int(doc: &json.JsonDoc, id: i32) -> bool {
+    if json.kind_of(doc, id) != 2 { return false; }
+    let text: String = json.text_of(doc, id);
+    let b = text.as_bytes();
+    let mut i: usize = if b[0] == 45 { 1 } else { 0 };
+    if b.len() - i > 9 { return false; }
+    while i < b.len() {
+        if !strutil.is_digit(b[i]) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn int_field(doc: &json.JsonDoc, obj: i32, key: &str, default: i32, min: i32, c: &mut Config, where_: &str) -> i32 {
     let id: i32 = json.object_get(doc, obj, key);
     if id < 0 { return default; }
-    if json.kind_of(doc, id) == 2 {
-        return json.as_i64(doc, id) as i32;
+    if !is_int(doc, id) || (json.as_i64(doc, id) as i32) < min {
+        wrong(c, where_, key, strutil.cat("an integer of at least ", strutil.i64_to_string(min as i64).as_str(), "").as_str());
+        return default;
     }
-    default
+    json.as_i64(doc, id) as i32
 }
 
-fn str_field(doc: &json.JsonDoc, obj: i32, key: &str, default: &str) -> String {
+fn number_field(doc: &json.JsonDoc, obj: i32, key: &str, default: f64, c: &mut Config, where_: &str) -> f64 {
     let id: i32 = json.object_get(doc, obj, key);
-    if id < 0 { return strutil.copy_str(default); }
-    if json.kind_of(doc, id) == 3 {
-        return json.text_of(doc, id);
+    if id < 0 { return default; }
+    if json.kind_of(doc, id) != 2 || json.as_f64(doc, id) < 0.0 { wrong(c, where_, key, "a number of at least 0"); }
+    json.as_f64(doc, id)
+}
+
+// Whole seconds, rounded up, so a short timeout never becomes "no timeout".
+fn timeout_field(doc: &json.JsonDoc, obj: i32, default: i32, c: &mut Config, where_: &str) -> i32 {
+    let v: f64 = number_field(doc, obj, "timeout", default as f64, c, where_);
+    if v <= 0.0 || v > 2000000.0 { wrong(c, where_, "timeout", "between 0 and 2000000 seconds"); return default; }
+    let whole: i32 = v as i32;
+    if (whole as f64) < v { whole + 1 } else { whole }
+}
+
+// A non-empty string. An absent key uses the default; "" as default means required.
+fn str_field(doc: &json.JsonDoc, obj: i32, key: &str, default: &str, c: &mut Config, where_: &str) -> String {
+    let id: i32 = json.object_get(doc, obj, key);
+    let out: String = if id < 0 { strutil.copy_str(default) } else { json.text_of(doc, id) };
+    if (id >= 0 && json.kind_of(doc, id) != 3) || out.len() == 0 { wrong(c, where_, key, "a non-empty string"); }
+    out
+}
+
+// The length of an array of tables, or 0 when it is absent.
+fn table_count(doc: &json.JsonDoc, id: i32, key: &str, c: &mut Config) -> i32 {
+    if id < 0 { return 0; }
+    if json.kind_of(doc, id) != 4 { wrong(c, "pawl.toml", key, "an array"); return 0; }
+    json.count_of(doc, id)
+}
+
+fn exit_codes(doc: &json.JsonDoc, obj: i32, c: &mut Config, where_: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec.new();
+    let id: i32 = json.object_get(doc, obj, "ok_exit_codes");
+    if id < 0 {
+        out.push(0);
+        return out;
     }
-    strutil.copy_str(default)
+    let mut i: i32 = 0;
+    while json.kind_of(doc, id) == 4 && i < json.count_of(doc, id) {
+        let item: i32 = json.child_at(doc, id, i);
+        if !is_int(doc, item) { wrong(c, where_, "ok_exit_codes", "a list of integers"); }
+        out.push(json.as_i64(doc, item) as i32);
+        i = i + 1;
+    }
+    if out.len() == 0 { wrong(c, where_, "ok_exit_codes", "a non-empty list of integers"); }
+    out
+}
+
+fn indexed(what: &str, i: i32) -> String {
+    let n: String = strutil.i64_to_string(i as i64);
+    strutil.cat(what, "[", strutil.cat(n.as_str(), "]", "").as_str())
+}
+
+fn claim_name(names: &mut Vec<String>, name: &String, c: &mut Config) {
+    if strutil.vec_contains(&*names, name.as_str()) { fail_cfg(c, "suite and metric names must be unique"); }
+    names.push(strutil.copy_string(name));
+}
+
+fn check_extract(extract: &str, c: &mut Config, where_: &str) {
+    if str_eq(extract, "count-lines") || strutil.starts_with(extract, "json:") { return; }
+    let from: usize = if strutil.starts_with(extract, "regex:") { 6 } else if strutil.starts_with(extract, "count-regex:") { 12 } else { 0 };
+    if from == 0 {
+        wrong(c, where_, "extract", "regex:..., count-regex:..., json:..., or count-lines");
+        return;
+    }
+    let re: regex.Regex = regex.compile(strutil.substr(extract, from, extract.as_bytes().len()).as_str());
+    if !re.ok { fail_cfg(c, strutil.cat(where_, ": extract pattern: ", re.err.as_str()).as_str()); }
 }
 
 pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
@@ -210,11 +321,12 @@ pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
         metrics: Vec.new(),
         preflight_python: strutil.copy_str("python"),
         preflight_imports: Vec.new(),
+        preflight_commands: Vec.new(),
         protected: default_protected(),
         contracts: default_contracts(),
         tests: default_tests(),
         source: strutil.copy_str(source),
-        approval_label: strutil.copy_str("pawl-approved"),
+        approval_label: default_label(),
         approvers: Vec.new(),
         refuse_pr_author: false,
         fail_on_suspicious: false,
@@ -241,106 +353,71 @@ pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
         pa.push(strutil.copy_str("lock_in_ci"));
         pa.push(strutil.copy_str("quarantine_max_days"));
         keys_ok(&doc, pawl, &pa, "[pawl]", &mut c);
-        c.baseline = str_field(&doc, pawl, "baseline", "pawl.baseline.json");
-        c.debt_log = str_field(&doc, pawl, "debt_log", "PAWL_DEBT.md");
-        c.lock_in_ci = bool_field(&doc, pawl, "lock_in_ci", true);
-        c.quarantine_max_days = int_field(&doc, pawl, "quarantine_max_days", 30);
+        c.baseline = str_field(&doc, pawl, "baseline", "pawl.baseline.json", &mut c, "[pawl]");
+        c.debt_log = str_field(&doc, pawl, "debt_log", "PAWL_DEBT.md", &mut c, "[pawl]");
+        c.lock_in_ci = bool_field(&doc, pawl, "lock_in_ci", true, &mut c, "[pawl]");
+        c.quarantine_max_days = int_field(&doc, pawl, "quarantine_max_days", 30, 0, &mut c, "[pawl]");
     }
 
+    let mut names: Vec<String> = Vec.new();
     let suites: i32 = json.object_get(&doc, doc.root, "suite");
-    if suites >= 0 && json.kind_of(&doc, suites) == 4 {
-        let n: i32 = json.count_of(&doc, suites);
-        let mut i: i32 = 0;
-        while i < n {
-            let s: i32 = json.child_at(&doc, suites, i);
-            let mut sa: Vec<String> = Vec.new();
-            sa.push(strutil.copy_str("name"));
-            sa.push(strutil.copy_str("adapter"));
-            sa.push(strutil.copy_str("command"));
-            sa.push(strutil.copy_str("identity"));
-            sa.push(strutil.copy_str("isolate_max"));
-            sa.push(strutil.copy_str("timeout"));
-            sa.push(strutil.copy_str("junit_path"));
-            sa.push(strutil.copy_str("ci_only"));
-            sa.push(strutil.copy_str("check_orders"));
-            sa.push(strutil.copy_str("order_args"));
-            sa.push(strutil.copy_str("cwd"));
-            let mut where_: String = strutil.copy_str("suite[");
-            where_.push_str(strutil.i64_to_string(i as i64).as_str());
-            where_.push(93 as char);
-            keys_ok(&doc, s, &sa, where_.as_str(), &mut c);
-            let name: String = str_field(&doc, s, "name", "");
-            let adapter: String = str_field(&doc, s, "adapter", "");
-            if name.len() == 0 { fail_cfg(&mut c, "suite name must be a non-empty string"); }
-            if adapter.len() == 0 { fail_cfg(&mut c, "suite adapter must be a non-empty string"); }
-            let identity: String = str_field(&doc, s, "identity", "ids");
-            if !str_eq(identity.as_str(), "ids") && !str_eq(identity.as_str(), "count") {
-                fail_cfg(&mut c, "identity must be ids or count");
-            }
-            let cmd_id: i32 = json.object_get(&doc, s, "command");
-            let command: Vec<String> = command_from(&doc, cmd_id, &mut c, where_.as_str());
-            let timeout_id: i32 = json.object_get(&doc, s, "timeout");
-            let mut timeout: i32 = 3600;
-            if timeout_id >= 0 {
-                timeout = json.as_f64(&doc, timeout_id) as i32;
-            }
-            c.suites.push(SuiteCfg {
-                name: name,
-                adapter: adapter,
-                command: command,
-                identity: identity,
-                isolate_max: int_field(&doc, s, "isolate_max", 10),
-                timeout: timeout,
-                ci_only: bool_field(&doc, s, "ci_only", false),
-                check_orders: int_field(&doc, s, "check_orders", 1),
-                cwd: str_field(&doc, s, "cwd", "."),
-            });
-            i = i + 1;
+    let suite_keys: Vec<String> = strutil.split_char("name adapter command identity isolate_max timeout junit_path ci_only check_orders order_args cwd", 32);
+    let mut i: i32 = 0;
+    while i < table_count(&doc, suites, "suite", &mut c) {
+        let s: i32 = json.child_at(&doc, suites, i);
+        let label: String = indexed("suite", i);
+        let where_ = label.as_str();
+        keys_ok(&doc, s, &suite_keys, where_, &mut c);
+        let name: String = str_field(&doc, s, "name", "", &mut c, where_);
+        claim_name(&mut names, &name, &mut c);
+        let adapter: String = str_field(&doc, s, "adapter", "", &mut c, where_);
+        if !strutil.vec_contains(&strutil.split_char("pytest junit jest vitest go cargo", 32), adapter.as_str()) {
+            wrong(&mut c, where_, "adapter", "one of pytest, junit, jest, vitest, go, cargo");
         }
+        let identity: String = str_field(&doc, s, "identity", "ids", &mut c, where_);
+        if !str_eq(identity.as_str(), "ids") && !str_eq(identity.as_str(), "count") { wrong(&mut c, where_, "identity", "'ids' or 'count'"); }
+        let suite: SuiteCfg = SuiteCfg {
+            name: name,
+            adapter: adapter,
+            command: command_from(&doc, json.object_get(&doc, s, "command"), &mut c, where_),
+            identity: identity,
+            isolate_max: int_field(&doc, s, "isolate_max", 10, 0, &mut c, where_),
+            timeout: timeout_field(&doc, s, 3600, &mut c, where_),
+            ci_only: bool_field(&doc, s, "ci_only", false, &mut c, where_),
+            check_orders: int_field(&doc, s, "check_orders", 1, 1, &mut c, where_),
+            cwd: str_field(&doc, s, "cwd", ".", &mut c, where_),
+        };
+        c.suites.push(suite);
+        i = i + 1;
     }
 
     let metrics: i32 = json.object_get(&doc, doc.root, "metric");
-    if metrics >= 0 && json.kind_of(&doc, metrics) == 4 {
-        let n: i32 = json.count_of(&doc, metrics);
-        let mut i: i32 = 0;
-        while i < n {
-            let m: i32 = json.child_at(&doc, metrics, i);
-            let mut ma: Vec<String> = Vec.new();
-            ma.push(strutil.copy_str("name"));
-            ma.push(strutil.copy_str("command"));
-            ma.push(strutil.copy_str("direction"));
-            ma.push(strutil.copy_str("extract"));
-            ma.push(strutil.copy_str("timeout"));
-            ma.push(strutil.copy_str("ci_only"));
-            ma.push(strutil.copy_str("ok_exit_codes"));
-            ma.push(strutil.copy_str("cwd"));
-            ma.push(strutil.copy_str("tolerance"));
-            keys_ok(&doc, m, &ma, "metric", &mut c);
-            let cmd_id: i32 = json.object_get(&doc, m, "command");
-            let command: Vec<String> = command_from(&doc, cmd_id, &mut c, "metric");
-            let extract: String = str_field(&doc, m, "extract", "");
-            if !(strutil.starts_with(extract.as_str(), "regex:") || strutil.starts_with(extract.as_str(), "count-regex:") || strutil.starts_with(extract.as_str(), "json:") || str_eq(extract.as_str(), "count-lines")) {
-                fail_cfg(&mut c, "extract must start with regex:, count-regex:, json: or be count-lines");
-            }
-            let direction: String = str_field(&doc, m, "direction", "");
-            let mut timeout: i32 = 1800;
-            let timeout_id: i32 = json.object_get(&doc, m, "timeout");
-            if timeout_id >= 0 { timeout = json.as_f64(&doc, timeout_id) as i32; }
-            let mut tol: f64 = 0.0;
-            let tol_id: i32 = json.object_get(&doc, m, "tolerance");
-            if tol_id >= 0 { tol = json.as_f64(&doc, tol_id); }
-            c.metrics.push(MetricCfg {
-                name: str_field(&doc, m, "name", ""),
-                command: command,
-                direction: direction,
-                extract: extract,
-                timeout: timeout,
-                ci_only: bool_field(&doc, m, "ci_only", false),
-                cwd: str_field(&doc, m, "cwd", "."),
-                tolerance: tol,
-            });
-            i = i + 1;
-        }
+    let metric_keys: Vec<String> = strutil.split_char("name command direction extract timeout ci_only ok_exit_codes cwd tolerance", 32);
+    i = 0;
+    while i < table_count(&doc, metrics, "metric", &mut c) {
+        let m: i32 = json.child_at(&doc, metrics, i);
+        let label: String = indexed("metric", i);
+        let where_ = label.as_str();
+        keys_ok(&doc, m, &metric_keys, where_, &mut c);
+        let name: String = str_field(&doc, m, "name", "", &mut c, where_);
+        claim_name(&mut names, &name, &mut c);
+        let direction: String = str_field(&doc, m, "direction", "", &mut c, where_);
+        if !str_eq(direction.as_str(), "down") && !str_eq(direction.as_str(), "up") { wrong(&mut c, where_, "direction", "'down' or 'up'"); }
+        let extract: String = str_field(&doc, m, "extract", "", &mut c, where_);
+        check_extract(extract.as_str(), &mut c, where_);
+        let metric: MetricCfg = MetricCfg {
+            name: name,
+            command: command_from(&doc, json.object_get(&doc, m, "command"), &mut c, where_),
+            direction: direction,
+            extract: extract,
+            timeout: timeout_field(&doc, m, 1800, &mut c, where_),
+            ci_only: bool_field(&doc, m, "ci_only", false, &mut c, where_),
+            ok_exit_codes: exit_codes(&doc, m, &mut c, where_),
+            cwd: str_field(&doc, m, "cwd", ".", &mut c, where_),
+            tolerance: number_field(&doc, m, "tolerance", 0.0, &mut c, where_),
+        };
+        c.metrics.push(metric);
+        i = i + 1;
     }
 
     let pf: i32 = json.object_get(&doc, doc.root, "preflight");
@@ -350,19 +427,33 @@ pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
         pfa.push(strutil.copy_str("imports"));
         pfa.push(strutil.copy_str("commands"));
         keys_ok(&doc, pf, &pfa, "preflight", &mut c);
-        c.preflight_python = str_field(&doc, pf, "python", "python");
+        c.preflight_python = str_field(&doc, pf, "python", "python", &mut c, "preflight");
         let imps: i32 = json.object_get(&doc, pf, "imports");
-        if imps >= 0 && json.kind_of(&doc, imps) == 4 {
-            let n: i32 = json.count_of(&doc, imps);
-            let mut i: i32 = 0;
-            while i < n {
-                let it: i32 = json.child_at(&doc, imps, i);
-                c.preflight_imports.push(ImportCheck {
-                    module: str_field(&doc, it, "module", ""),
-                    expect_under: str_field(&doc, it, "expect_under", "."),
-                });
-                i = i + 1;
+        i = 0;
+        while i < table_count(&doc, imps, "preflight.imports", &mut c) {
+            let it: i32 = json.child_at(&doc, imps, i);
+            let label: String = indexed("preflight.imports", i);
+            let check: ImportCheck = ImportCheck {
+                module: str_field(&doc, it, "module", "", &mut c, label.as_str()),
+                expect_under: str_field(&doc, it, "expect_under", ".", &mut c, label.as_str()),
+            };
+            c.preflight_imports.push(check);
+            i = i + 1;
+        }
+        let cmds: i32 = json.object_get(&doc, pf, "commands");
+        i = 0;
+        while i < table_count(&doc, cmds, "preflight.commands", &mut c) {
+            let label: String = indexed("preflight.commands", i);
+            let words: Vec<String> = command_from(&doc, json.child_at(&doc, cmds, i), &mut c, label.as_str());
+            let mut joined: String = String.new();
+            let mut w: usize = 0;
+            while w < words.len() {
+                if w > 0 { joined.push(31 as char); }
+                joined.push_str(words[w].as_str());
+                w = w + 1;
             }
+            c.preflight_commands.push(joined);
+            i = i + 1;
         }
     }
 
@@ -379,48 +470,26 @@ pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
         ga.push(strutil.copy_str("refuse_pr_author"));
         ga.push(strutil.copy_str("fail_on_suspicious"));
         keys_ok(&doc, g, &ga, "guard", &mut c);
-        let prot: i32 = json.object_get(&doc, g, "protected");
-        if prot >= 0 { c.protected = str_list_from(&doc, prot); }
-        let extra: i32 = json.object_get(&doc, g, "extra_protected");
-        if extra >= 0 {
-            let xs: Vec<String> = str_list_from(&doc, extra);
-            let mut i: usize = 0;
-            while i < xs.len() {
-                c.protected.push(strutil.copy_string(&xs[i]));
-                i = i + 1;
-            }
-        }
-        let ct: i32 = json.object_get(&doc, g, "contracts");
-        if ct >= 0 { c.contracts = str_list_from(&doc, ct); }
-        let extra_ct: i32 = json.object_get(&doc, g, "extra_contracts");
-        if extra_ct >= 0 {
-            let xs2: Vec<String> = str_list_from(&doc, extra_ct);
-            let mut j: usize = 0;
-            while j < xs2.len() {
-                c.contracts.push(strutil.copy_string(&xs2[j]));
-                j = j + 1;
-            }
-        }
-        let ts: i32 = json.object_get(&doc, g, "tests");
-        if ts >= 0 { c.tests = str_list_from(&doc, ts); }
-        c.approval_label = str_field(&doc, g, "approval_label", "pawl-approved");
-        let ap: i32 = json.object_get(&doc, g, "approvers");
-        if ap >= 0 {
-            if json.kind_of(&doc, ap) != 4 || !json.is_string_list(&doc, ap) {
-                fail_cfg(&mut c, "guard.approvers must be a list of GitHub logins");
-            } else {
-                c.approvers = str_list_from(&doc, ap);
-            }
-        }
-        let rpa: i32 = json.object_get(&doc, g, "refuse_pr_author");
-        if rpa >= 0 {
-            if json.kind_of(&doc, rpa) != 1 {
-                fail_cfg(&mut c, "guard.refuse_pr_author must be true or false");
-            } else {
-                c.refuse_pr_author = json.flag_of(&doc, rpa) != 0;
-            }
-        }
-        c.fail_on_suspicious = bool_field(&doc, g, "fail_on_suspicious", false);
+        if json.object_get(&doc, g, "protected") >= 0 { c.protected = Vec.new(); }
+        if json.object_get(&doc, g, "contracts") >= 0 { c.contracts = Vec.new(); }
+        if json.object_get(&doc, g, "tests") >= 0 { c.tests = Vec.new(); }
+        let mut lists: Vec<String> = Vec.new();
+        str_list(&doc, g, "protected", &mut c, "guard", &mut lists);
+        str_list(&doc, g, "extra_protected", &mut c, "guard", &mut lists);
+        strutil.push_all(&mut c.protected, &lists);
+        lists = Vec.new();
+        str_list(&doc, g, "contracts", &mut c, "guard", &mut lists);
+        str_list(&doc, g, "extra_contracts", &mut c, "guard", &mut lists);
+        strutil.push_all(&mut c.contracts, &lists);
+        lists = Vec.new();
+        str_list(&doc, g, "tests", &mut c, "guard", &mut lists);
+        strutil.push_all(&mut c.tests, &lists);
+        lists = Vec.new();
+        str_list(&doc, g, "approvers", &mut c, "guard", &mut lists);
+        c.approvers = lists;
+        c.approval_label = str_field(&doc, g, "approval_label", "pawl-approved", &mut c, "guard");
+        c.refuse_pr_author = bool_field(&doc, g, "refuse_pr_author", false, &mut c, "guard");
+        c.fail_on_suspicious = bool_field(&doc, g, "fail_on_suspicious", false, &mut c, "guard");
     }
 
     if c.suites.len() + c.metrics.len() == 0 {
@@ -429,11 +498,11 @@ pub fn parse_config(text: &str, root: &str, source: &str) -> Config {
     c
 }
 
-fn clone_strings(v: &Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new();
+fn clone_ints(v: &Vec<i32>) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec.new();
     let mut i: usize = 0;
     while i < v.len() {
-        out.push(strutil.copy_string(&v[i]));
+        out.push(v[i]);
         i = i + 1;
     }
     out
@@ -443,7 +512,7 @@ pub fn clone_suite(s: &SuiteCfg) -> SuiteCfg {
     SuiteCfg {
         name: strutil.copy_string(&s.name),
         adapter: strutil.copy_string(&s.adapter),
-        command: clone_strings(&s.command),
+        command: strutil.clone_vec(&s.command),
         identity: strutil.copy_string(&s.identity),
         isolate_max: s.isolate_max,
         timeout: s.timeout,
@@ -465,11 +534,12 @@ pub fn clone_config(c: &Config) -> Config {
     while i < c.metrics.len() {
         metrics.push(MetricCfg {
             name: strutil.copy_string(&c.metrics[i].name),
-            command: clone_strings(&c.metrics[i].command),
+            command: strutil.clone_vec(&c.metrics[i].command),
             direction: strutil.copy_string(&c.metrics[i].direction),
             extract: strutil.copy_string(&c.metrics[i].extract),
             timeout: c.metrics[i].timeout,
             ci_only: c.metrics[i].ci_only,
+            ok_exit_codes: clone_ints(&c.metrics[i].ok_exit_codes),
             cwd: strutil.copy_string(&c.metrics[i].cwd),
             tolerance: c.metrics[i].tolerance,
         });
@@ -496,12 +566,13 @@ pub fn clone_config(c: &Config) -> Config {
         metrics: metrics,
         preflight_python: strutil.copy_string(&c.preflight_python),
         preflight_imports: imports,
-        protected: clone_strings(&c.protected),
-        contracts: clone_strings(&c.contracts),
-        tests: clone_strings(&c.tests),
+        preflight_commands: strutil.clone_vec(&c.preflight_commands),
+        protected: strutil.clone_vec(&c.protected),
+        contracts: strutil.clone_vec(&c.contracts),
+        tests: strutil.clone_vec(&c.tests),
         source: strutil.copy_string(&c.source),
         approval_label: strutil.copy_string(&c.approval_label),
-        approvers: clone_strings(&c.approvers),
+        approvers: strutil.clone_vec(&c.approvers),
         refuse_pr_author: c.refuse_pr_author,
         fail_on_suspicious: c.fail_on_suspicious,
     }

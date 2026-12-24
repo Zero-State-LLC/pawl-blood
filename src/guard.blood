@@ -3,13 +3,16 @@ mod glob;
 mod gitutil;
 mod contracts;
 mod baseline;
+mod baseline_diff;
+mod runner_config;
+mod pyscan;
+mod trust;
 mod config;
 mod tables;
 mod skipscan;
 mod workflow_lint;
 mod replay;
 mod effects;
-mod sys;
 
 pub struct Finding {
     rule: String,
@@ -29,17 +32,33 @@ pub struct GuardReport {
     notes: Vec<String>,
     config_source: String,
     approved: bool,
+    approval: trust.Approval,
+}
+
+pub fn new_report(base: &str) -> GuardReport {
+    GuardReport {
+        status: strutil.copy_str("pass"), error: String.new(), exit_code: 0, base: strutil.copy_str(base),
+        findings: Vec.new(), notes: Vec.new(), config_source: String.new(), approved: false,
+        approval: trust.no_approval(""),
+    }
+}
+
+pub fn set_error(r: &mut GuardReport, msg: &str) {
+    r.status = strutil.copy_str("error");
+    r.error = strutil.copy_str(msg);
+    r.exit_code = 2;
 }
 
 fn add_finding(r: &mut GuardReport, rule: &str, severity: &str, path: &str, message: &str) {
-    r.findings.push(Finding {
-        rule: strutil.copy_str(rule),
-        severity: strutil.copy_str(severity),
-        path: strutil.copy_str(path),
-        message: strutil.copy_str(message),
-        fix: tables.fix_for(rule),
-        ids: Vec.new(),
-    });
+    add_finding_ids(r, rule, severity, path, message, Vec.new());
+}
+
+fn add_all(r: &mut GuardReport, rule: &str, severity: &str, path: &str, prefix: &str, messages: &Vec<String>) {
+    let mut i: usize = 0;
+    while i < messages.len() {
+        add_finding(r, rule, severity, path, strutil.cat(prefix, messages[i].as_str(), "").as_str());
+        i = i + 1;
+    }
 }
 
 fn add_finding_ids(r: &mut GuardReport, rule: &str, severity: &str, path: &str, message: &str, ids: Vec<String>) {
@@ -101,101 +120,8 @@ fn meaningful(lines: &Vec<String>) -> Vec<String> {
     out
 }
 
-fn find_hash(names: &Vec<String>, hashes: &Vec<String>, name: &str) -> String {
-    let mut i: usize = 0;
-    while i < names.len() {
-        if str_eq(names[i].as_str(), name) {
-            return strutil.copy_string(&hashes[i]);
-        }
-        i = i + 1;
-    }
-    String.new()
-}
-
-fn reason_line(line: &str) -> bool {
-    if !strutil.starts_with(line, "- Reason:") {
-        return false;
-    }
-    let rest: String = strutil.substr(line, 9, line.as_bytes().len());
-    let b = rest.as_bytes();
-    if b.len() == 0 {
-        return false;
-    }
-    if !(b[0] == 32 || b[0] == 9) {
-        return false;
-    }
-    let t: String = strutil.trim(rest.as_str());
-    t.len() > 0
-}
-
-fn loosened_entry(line: &str) -> bool {
-    if strutil.starts_with(line, "- LOOSENED") {
-        return true;
-    }
-    strutil.starts_with(line, "## ") && strutil.contains(line, "(LOOSENED)")
-}
-
 pub fn added_debt_has_loosen_reason(added: &Vec<String>) -> bool {
-    let mut has_reason: bool = false;
-    let mut has_entry: bool = false;
-    let mut i: usize = 0;
-    while i < added.len() {
-        if reason_line(added[i].as_str()) { has_reason = true; }
-        if loosened_entry(added[i].as_str()) { has_entry = true; }
-        i = i + 1;
-    }
-    has_reason && has_entry
-}
-
-fn baseline_loosened(base_text: &str, head_text: &str, loosened: &mut Vec<String>, tightened: &mut Vec<String>) {
-    if head_text.as_bytes().len() == 0 {
-        loosened.push(strutil.copy_str("baseline file deleted"));
-        return;
-    }
-    if base_text.as_bytes().len() == 0 {
-        tightened.push(strutil.copy_str("baseline file added"));
-        return;
-    }
-    let old: baseline.Baseline = baseline.parse_baseline(base_text, "base baseline");
-    let new: baseline.Baseline = baseline.parse_baseline(head_text, "head baseline");
-    if !old.ok || !new.ok {
-        loosened.push(strutil.copy_str("baseline unreadable"));
-        return;
-    }
-    let mut i: usize = 0;
-    while i < old.suites.len() {
-        let idx: i32 = baseline.find_suite(&new, old.suites[i].name.as_str());
-        if idx < 0 {
-            let mut m: String = strutil.copy_string(&old.suites[i].name);
-            m.push_str(": suite removed from baseline");
-            loosened.push(m);
-            i = i + 1;
-            continue;
-        }
-        let cur_i: usize = idx as usize;
-        let mut k: usize = 0;
-        while k < new.suites[cur_i].failing_ids.len() {
-            if !strutil.vec_contains(&old.suites[i].failing_ids, new.suites[cur_i].failing_ids[k].as_str()) {
-                let mut m: String = strutil.copy_string(&old.suites[i].name);
-                m.push_str(": failing IDs added");
-                loosened.push(m);
-                break;
-            }
-            k = k + 1;
-        }
-        if new.suites[cur_i].collected < old.suites[i].collected {
-            loosened.push(strutil.copy_str("collected floor lowered"));
-        }
-        k = 0;
-        while k < old.suites[i].collected_ids.len() {
-            if !strutil.vec_contains(&new.suites[cur_i].collected_ids, old.suites[i].collected_ids[k].as_str()) {
-                loosened.push(strutil.copy_str("collected IDs removed"));
-                break;
-            }
-            k = k + 1;
-        }
-        i = i + 1;
-    }
+    baseline_diff.added_debt_has_loosen_reason(added)
 }
 
 fn verb_of(status: &str) -> String {
@@ -204,83 +130,169 @@ fn verb_of(status: &str) -> String {
     strutil.copy_str("modified")
 }
 
-pub fn loosening_lacks_reason(cfg: &config.Config, base_ref: &str) -> bool / {effects.Fs, effects.Git} {
-    let mut top: String = String.new();
-    if !gitutil.toplevel(cfg.root.as_str(), &mut top) {
-        return false;
-    }
-    let mut pre: String = String.new();
-    gitutil.prefix(cfg.root.as_str(), &mut pre);
-    let mut mb: String = String.new();
-    if !gitutil.merge_base(cfg.root.as_str(), base_ref, &mut mb) {
-        return false;
-    }
-    let mut bl_rel: String = strutil.copy_string(&pre);
-    bl_rel.push_str(cfg.baseline.as_str());
-    let mut base_bl: String = String.new();
-    let has_base: bool = gitutil.show(top.as_str(), mb.as_str(), bl_rel.as_str(), &mut base_bl);
-    let mut head_path: String = strutil.join_slash(cfg.root.as_str(), cfg.baseline.as_str());
-    let mut head_bl: String = String.new();
-    let has_head: bool = perform effects.Fs.exists(head_path.as_str());
-    if has_head {
-        perform effects.Fs.read(head_path.as_str(), &mut head_bl);
-    }
-    let mut loosened: Vec<String> = Vec.new();
-    let mut tightened: Vec<String> = Vec.new();
-    let bt: String = if has_base { strutil.copy_string(&base_bl) } else { String.new() };
-    let ht: String = if has_head { strutil.copy_string(&head_bl) } else { String.new() };
-    baseline_loosened(bt.as_str(), ht.as_str(), &mut loosened, &mut tightened);
-    if loosened.len() == 0 {
-        return false;
-    }
-    let mut debt_rel: String = strutil.copy_string(&pre);
-    debt_rel.push_str(cfg.debt_log.as_str());
-    let mut base_debt: String = String.new();
-    gitutil.show(top.as_str(), mb.as_str(), debt_rel.as_str(), &mut base_debt);
-    let mut debt_path: String = strutil.join_slash(cfg.root.as_str(), cfg.debt_log.as_str());
-    let mut head_debt: String = String.new();
-    if perform effects.Fs.exists(debt_path.as_str()) {
-        perform effects.Fs.read(debt_path.as_str(), &mut head_debt);
-    }
-    let base_lines: Vec<String> = strutil.split_lines(base_debt.as_str());
-    let head_lines: Vec<String> = strutil.split_lines(head_debt.as_str());
-    let mut added: Vec<String> = Vec.new();
+// "## <heading> open" at the end of a line: an escalation that still waits.
+fn open_escalations(lines: &Vec<String>) -> i32 {
+    let mut n: i32 = 0;
     let mut i: usize = 0;
-    while i < head_lines.len() {
-        if !strutil.vec_contains(&base_lines, head_lines[i].as_str()) {
-            added.push(strutil.copy_string(&head_lines[i]));
+    while i < lines.len() {
+        let t: String = strutil.trim(strutil.cat("x", lines[i].as_str(), "").as_str());
+        let b = t.as_bytes();
+        if strutil.starts_with(t.as_str(), "x## ") && strutil.ends_with(t.as_str(), "open") && b.len() > 8 && !strutil.is_word(b[b.len() - 5]) {
+            n = n + 1;
         }
         i = i + 1;
     }
-    !added_debt_has_loosen_reason(&added)
+    n
+}
+
+fn counted(n: i32, rest: &str) -> String {
+    strutil.cat(strutil.i64_to_string(n as i64).as_str(), rest, "")
+}
+
+fn load_changes(top: &str, mb: &str, pre: &str, out: &mut Vec<contracts.Change>) -> bool / {effects.Fs, effects.Git} {
+    let mut statuses: Vec<String> = Vec.new();
+    let mut paths: Vec<String> = Vec.new();
+    if !gitutil.changed_files(top, mb, &mut statuses, &mut paths) { return false; }
+    let mut i: usize = 0;
+    while i < paths.len() {
+        let path = paths[i].as_str();
+        let mut head_text: String = String.new();
+        let has_head: bool = perform effects.Fs.read(strutil.join_slash(top, path).as_str(), &mut head_text) == 0;
+        let mut base_text: String = String.new();
+        let has_base: bool = !str_eq(statuses[i].as_str(), "A") && gitutil.show(top, mb, path, &mut base_text);
+        out.push(contracts.Change {
+            path: strutil.copy_str(path),
+            rel: root_relative(path, pre),
+            status: strutil.copy_string(&statuses[i]),
+            has_base: has_base,
+            base_text: base_text,
+            has_head: has_head,
+            head_text: head_text,
+        });
+        i = i + 1;
+    }
+    true
+}
+
+fn report_moves(r: &mut GuardReport, moves: &contracts.Moves, registry: &contracts.Registry, pre: &str) {
+    let mut i: usize = 0;
+    while i < moves.files.len() {
+        let old = moves.files[i].as_str();
+        let new = moves.targets[i].as_str();
+        if moves.intact[i] {
+            add_finding(r, "SPEC_AUTHORITY_MOVED", "info", new, strutil.cat("normative contract moved from ", old, ", content unchanged").as_str());
+            if strutil.vec_contains(&registry.files, root_relative(old, pre).as_str()) {
+                add_finding(r, "SPEC_AUTHORITY_MOVED", "warn", old, strutil.cat("registered contract moved to ", new, "; run pawl contracts update").as_str());
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < moves.doc_from.len() {
+        let what: String = strutil.cat("contract docstring ", moves.doc_name[i].as_str(), " moved from ");
+        add_finding(r, "SPEC_AUTHORITY_MOVED", "info", moves.doc_to[i].as_str(), strutil.cat(what.as_str(), moves.doc_from[i].as_str(), "").as_str());
+        i = i + 1;
+    }
+}
+
+fn check_baseline(r: &mut GuardReport, cfg: &config.Config, c: &contracts.Change, today: i64) {
+    let path = c.path.as_str();
+    let mut ch: baseline_diff.Change = baseline_diff.classify(c.has_base, c.base_text.as_str(), c.has_head, c.head_text.as_str());
+    if c.has_head {
+        // The trusted quarantine limit applies to the head baseline too.
+        let head: baseline.Baseline = baseline.parse_baseline(c.head_text.as_str(), "head baseline");
+        let over: String = baseline.quarantine_ok(&head, cfg.quarantine_max_days, today, "head baseline");
+        if head.ok && over.len() > 0 { ch.loosened.push(over); }
+    }
+    add_all(r, "BASELINE_LOOSENED", "block", path, "", &ch.loosened);
+    add_all(r, "BASELINE_TIGHTENED", "info", path, "", &ch.tightened);
+    if ch.loosened.len() > 0 {
+        add_finding(r, "PROTECTED_CHANGED", "block", path, "baseline changed: loosened or unrecognized change");
+    } else {
+        add_finding(r, "PROTECTED_CHANGED", "info", path, "baseline changed: tightening only");
+    }
+}
+
+fn check_escalations(r: &mut GuardReport, path: &str, removed: &Vec<String>, added: &Vec<String>) {
+    let closed: i32 = open_escalations(removed);
+    let opened: i32 = open_escalations(added);
+    if closed > 0 { add_finding(r, "ESCALATION_RESOLVED", "block", path, counted(closed, " escalation(s) closed in this change; a human must approve").as_str()); }
+    if opened > 0 { add_finding(r, "ESCALATION_OPEN", "block", path, counted(opened, " open escalation(s): a human must decide").as_str()); }
+}
+
+// Every rule for one ordinary changed file. Returns true when the change
+// deleted or edited an existing test, so replay must run it.
+fn check_file(r: &mut GuardReport, cfg: &config.Config, c: &contracts.Change, removed: &Vec<String>, added: &Vec<String>) -> bool {
+    let path = c.path.as_str();
+    let status = c.status.as_str();
+    let mut test_changed: bool = false;
+    if matches_path(path, c.rel.as_str(), &cfg.protected) {
+        add_finding(r, "PROTECTED_CHANGED", "block", path, strutil.cat("protected gate file ", verb_of(status).as_str(), "").as_str());
+    }
+    let mut wf: Vec<String> = Vec.new();
+    workflow_lint.workflow_bypass_messages(path, status, c.base_text.as_str(), c.head_text.as_str(), c.has_base, c.has_head, &mut wf);
+    add_all(r, "WORKFLOW_BYPASS", "block", path, "", &wf);
+    let text: String = skipscan.join_added(added);
+    let is_python: bool = strutil.ends_with(path, ".py");
+    let is_test: bool = matches_path(path, c.rel.as_str(), &cfg.tests);
+    if is_test {
+        if str_eq(status, "D") {
+            add_finding(r, "TEST_DELETED", "block", path, "test file deleted");
+            return true;
+        }
+        let gone: i32 = meaningful(removed).len() as i32;
+        if gone > 0 {
+            add_finding(r, "TEST_MODIFIED", "block", path, counted(gone, " existing test line(s) changed or removed; existing tests are read-only for agents").as_str());
+            test_changed = true;
+        }
+        let mut hits: Vec<String> = Vec.new();
+        skipscan.scan_added(text.as_str(), &mut hits);
+        add_all(r, "SKIP_ADDED", "block", path, "added ", &hits);
+        if is_python {
+            let shadowed: Vec<String> = pyscan.shadowed_tests(c.head_text.as_str());
+            let mut i: usize = 0;
+            while i < shadowed.len() {
+                add_finding(r, "TEST_SHADOWED", "block", path, strutil.cat(shadowed[i].as_str(), " is defined twice; the first is never run", "").as_str());
+                i = i + 1;
+            }
+        }
+    }
+    if is_python { add_all(r, "HOOK_TAMPER", "block", path, "added ", &tables.hook_tamper(text.as_str())); }
+    if str_eq(status, "M") && runner_config.changed(path, c.base_text.as_str(), c.head_text.as_str()) {
+        add_finding(r, "TEST_CONFIG_CHANGED", "block", path, "test runner or coverage settings changed");
+    }
+    if !is_test && !str_eq(status, "D") {
+        add_all(r, "SUSPICIOUS_CODE", "block", path, "", &tables.suspicious_block(text.as_str()));
+        let severity: String = strutil.copy_str(if cfg.fail_on_suspicious { "block" } else { "warn" });
+        add_all(r, "SUSPICIOUS_CODE", severity.as_str(), path, "", &tables.suspicious_warn(text.as_str()));
+    }
+    test_changed
+}
+
+fn has_rule(r: &GuardReport, rule: &str) -> bool {
+    let mut i: usize = 0;
+    while i < r.findings.len() {
+        if str_eq(r.findings[i].rule.as_str(), rule) { return true; }
+        i = i + 1;
+    }
+    false
 }
 
 pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_replay: bool, ci: bool, today_days: i64) -> GuardReport / {effects.Fs, effects.Proc, effects.Git, effects.Clock} {
     let mut approved: bool = approved_in;
-    let mut report: GuardReport = GuardReport {
-        status: strutil.copy_str("pass"),
-        error: String.new(),
-        exit_code: 0,
-        base: String.new(),
-        findings: Vec.new(),
-        notes: Vec.new(),
-        config_source: strutil.copy_string(&cfg.source),
-        approved: approved,
-    };
+    let mut report: GuardReport = new_report("");
+    report.config_source = strutil.copy_string(&cfg.source);
+    report.approved = approved;
     let mut top: String = String.new();
     if !gitutil.toplevel(cfg.root.as_str(), &mut top) {
-        report.status = strutil.copy_str("error");
-        report.error = strutil.copy_str("git rev-parse --show-toplevel failed");
-        report.exit_code = 2;
+        set_error(&mut report, "git rev-parse --show-toplevel failed");
         return report;
     }
     let mut pre: String = String.new();
     gitutil.prefix(cfg.root.as_str(), &mut pre);
     let mut mb: String = String.new();
     if !gitutil.merge_base(cfg.root.as_str(), base_ref, &mut mb) {
-        report.status = strutil.copy_str("error");
-        report.error = strutil.copy_str("could not resolve base ref");
-        report.exit_code = 2;
+        set_error(&mut report, "could not resolve base ref");
         return report;
     }
     report.base = strutil.copy_str(base_ref);
@@ -292,155 +304,56 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_repl
     }
     report.base.push(41 as char);
 
-    let mut statuses: Vec<String> = Vec.new();
-    let mut paths: Vec<String> = Vec.new();
-    if !gitutil.changed_files(top.as_str(), mb.as_str(), &mut statuses, &mut paths) {
-        report.status = strutil.copy_str("error");
-        report.error = strutil.copy_str("git diff failed");
-        report.exit_code = 2;
+    let mut registry_text: String = String.new();
+    let registry_path: String = strutil.cat(pre.as_str(), contracts.registry_name().as_str(), "");
+    let has_registry: bool = gitutil.show(top.as_str(), mb.as_str(), registry_path.as_str(), &mut registry_text);
+    let registry: contracts.Registry = contracts.parse_registry(has_registry, registry_text.as_str());
+    if !registry.ok {
+        set_error(&mut report, registry.err.as_str());
         return report;
     }
+    let mut changes: Vec<contracts.Change> = Vec.new();
+    if !load_changes(top.as_str(), mb.as_str(), pre.as_str(), &mut changes) {
+        set_error(&mut report, "git could not list the changed files");
+        return report;
+    }
+    let moves: contracts.Moves = contracts.detect_moves(&changes, &cfg.contracts);
+    report_moves(&mut report, &moves, &registry, pre.as_str());
 
     let mut debt_added: Vec<String> = Vec.new();
     let mut test_changes: Vec<String> = Vec.new();
     let mut i: usize = 0;
-    while i < paths.len() {
-        let path: String = strutil.copy_string(&paths[i]);
-        let status: String = strutil.copy_string(&statuses[i]);
-        let rel: String = root_relative(path.as_str(), pre.as_str());
-        let mut head_text: String = String.new();
-        let mut head_path: String = strutil.join_slash(top.as_str(), path.as_str());
-        let head_exists: bool = perform effects.Fs.exists(head_path.as_str());
-        if head_exists {
-            perform effects.Fs.read(head_path.as_str(), &mut head_text);
-        }
-        let mut base_text: String = String.new();
-        let mut has_base: bool = false;
-        if !str_eq(status.as_str(), "A") {
-            has_base = gitutil.show(top.as_str(), mb.as_str(), path.as_str(), &mut base_text);
-        }
-        let mut diff: String = String.new();
+    while i < changes.len() {
+        let c: &contracts.Change = &changes[i];
+        let path = c.path.as_str();
+        let rel = c.rel.as_str();
         let mut removed: Vec<String> = Vec.new();
         let mut added: Vec<String> = Vec.new();
-        if str_eq(status.as_str(), "A") {
-            added = strutil.split_lines(head_text.as_str());
+        if str_eq(c.status.as_str(), "A") {
+            added = strutil.split_lines(c.head_text.as_str());
         } else {
-            gitutil.diff_text(top.as_str(), mb.as_str(), path.as_str(), &mut diff);
+            let mut diff: String = String.new();
+            if gitutil.diff_text(top.as_str(), mb.as_str(), path, &mut diff) != 0 {
+                set_error(&mut report, strutil.cat("git could not diff ", path, "").as_str());
+                return report;
+            }
             split_diff(diff.as_str(), &mut removed, &mut added);
         }
-
-        let in_contract: bool = matches_path(path.as_str(), rel.as_str(), &cfg.contracts);
-        if in_contract {
-            add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), "normative contract changed");
-        }
-        if strutil.ends_with(path.as_str(), ".py") {
-            let mut bn: Vec<String> = Vec.new();
-            let mut bh: Vec<String> = Vec.new();
-            let mut hn: Vec<String> = Vec.new();
-            let mut hh: Vec<String> = Vec.new();
-            if has_base { contracts.contract_docstrings(base_text.as_str(), &mut bn, &mut bh); }
-            if head_exists { contracts.contract_docstrings(head_text.as_str(), &mut hn, &mut hh); }
-            let mut k: usize = 0;
-            while k < bn.len() {
-                let after: String = find_hash(&hn, &hh, bn[k].as_str());
-                if after.len() == 0 {
-                    let mut msg: String = strutil.copy_str("contract docstring ");
-                    msg.push_str(bn[k].as_str());
-                    msg.push_str(" removed");
-                    add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), msg.as_str());
-                } else if !str_eq(after.as_str(), bh[k].as_str()) {
-                    let mut msg: String = strutil.copy_str("contract docstring ");
-                    msg.push_str(bn[k].as_str());
-                    msg.push_str(" changed");
-                    add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), msg.as_str());
-                }
-                k = k + 1;
-            }
-            k = 0;
-            while k < hn.len() {
-                let before: String = find_hash(&bn, &bh, hn[k].as_str());
-                if before.len() == 0 {
-                    let mut msg: String = strutil.copy_str("contract docstring ");
-                    msg.push_str(hn[k].as_str());
-                    msg.push_str(" added");
-                    add_finding(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path.as_str(), msg.as_str());
-                }
-                k = k + 1;
-            }
-        }
-
-        if str_eq(rel.as_str(), cfg.baseline.as_str()) {
-            let mut loosened: Vec<String> = Vec.new();
-            let mut tightened: Vec<String> = Vec.new();
-            let bt: String = if has_base { strutil.copy_string(&base_text) } else { String.new() };
-            let ht: String = if head_exists { strutil.copy_string(&head_text) } else { String.new() };
-            baseline_loosened(bt.as_str(), ht.as_str(), &mut loosened, &mut tightened);
-            let mut k: usize = 0;
-            while k < loosened.len() {
-                add_finding(&mut report, "BASELINE_LOOSENED", "block", path.as_str(), loosened[k].as_str());
-                k = k + 1;
-            }
-            k = 0;
-            while k < tightened.len() {
-                add_finding(&mut report, "BASELINE_TIGHTENED", "info", path.as_str(), tightened[k].as_str());
-                k = k + 1;
-            }
-            if loosened.len() > 0 {
-                add_finding(&mut report, "PROTECTED_CHANGED", "block", path.as_str(), "baseline changed: loosened or unrecognized change");
-            } else {
-                add_finding(&mut report, "PROTECTED_CHANGED", "info", path.as_str(), "baseline changed: tightening only");
-            }
-            i = i + 1;
-            continue;
-        }
-        if str_eq(rel.as_str(), cfg.debt_log.as_str()) {
+        let spec: Vec<String> = contracts.findings(c, verb_of(c.status.as_str()).as_str(), &cfg.contracts, &registry, &moves);
+        add_all(&mut report, "SPEC_AUTHORITY_CHANGED", "block", path, "", &spec);
+        if str_eq(rel, cfg.baseline.as_str()) {
+            check_baseline(&mut report, cfg, c, today_days);
+        } else if str_eq(rel, cfg.debt_log.as_str()) {
             debt_added = added;
-            let gone: Vec<String> = meaningful(&removed);
-            if gone.len() > 0 {
-                add_finding(&mut report, "DEBT_LOG_REWRITTEN", "block", path.as_str(), "the debt log is append-only");
+            if meaningful(&removed).len() > 0 {
+                add_finding(&mut report, "DEBT_LOG_REWRITTEN", "block", path, "the debt log is append-only");
             } else {
-                add_finding(&mut report, "DEBT_LOG_CHANGED", "info", path.as_str(), "debt log updated");
+                add_finding(&mut report, "DEBT_LOG_CHANGED", "info", path, "debt log updated");
             }
-            i = i + 1;
-            continue;
-        }
-        if matches_path(path.as_str(), rel.as_str(), &cfg.protected) {
-            let mut msg: String = strutil.copy_str("protected gate file ");
-            msg.push_str(verb_of(status.as_str()).as_str());
-            add_finding(&mut report, "PROTECTED_CHANGED", "block", path.as_str(), msg.as_str());
-        }
-        let mut wf: Vec<String> = Vec.new();
-        workflow_lint.workflow_bypass_messages(path.as_str(), status.as_str(), base_text.as_str(), head_text.as_str(), has_base, head_exists, &mut wf);
-        let mut w: usize = 0;
-        while w < wf.len() {
-            add_finding(&mut report, "WORKFLOW_BYPASS", "block", path.as_str(), wf[w].as_str());
-            w = w + 1;
-        }
-        let is_test: bool = matches_path(path.as_str(), rel.as_str(), &cfg.tests);
-        if is_test {
-            if str_eq(status.as_str(), "D") {
-                add_finding(&mut report, "TEST_DELETED", "block", path.as_str(), "test file deleted");
-                test_changes.push(strutil.copy_string(&path));
-                i = i + 1;
-                continue;
-            }
-            let gone: Vec<String> = meaningful(&removed);
-            if gone.len() > 0 {
-                let mut msg: String = strutil.i64_to_string(gone.len() as i64);
-                msg.push_str(" existing test line(s) changed or removed; existing tests are read-only for agents");
-                add_finding(&mut report, "TEST_MODIFIED", "block", path.as_str(), msg.as_str());
-                test_changes.push(strutil.copy_string(&path));
-            }
-            let text: String = skipscan.join_added(&added);
-            let mut hits: Vec<String> = Vec.new();
-            skipscan.scan_added(text.as_str(), &mut hits);
-            let mut k: usize = 0;
-            while k < hits.len() {
-                let mut msg: String = strutil.copy_str("added ");
-                msg.push_str(hits[k].as_str());
-                add_finding(&mut report, "SKIP_ADDED", "block", path.as_str(), msg.as_str());
-                k = k + 1;
-            }
+        } else if str_eq(rel, ".pawl/ESCALATIONS.md") {
+            check_escalations(&mut report, path, &removed, &added);
+        } else if check_file(&mut report, cfg, c, &removed, &added) {
+            test_changes.push(strutil.copy_str(path));
         }
         i = i + 1;
     }
@@ -449,9 +362,7 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_repl
         let mut rf: Vec<replay.ReplayFinding> = Vec.new();
         let mut rerr: String = String.new();
         if !replay.replay_base_tests(cfg, mb.as_str(), &test_changes, ci, today_days, &mut rf, &mut rerr) {
-            report.status = strutil.copy_str("error");
-            report.error = rerr;
-            report.exit_code = 2;
+            set_error(&mut report, rerr.as_str());
             return report;
         }
         let mut ri: usize = 0;
@@ -461,14 +372,8 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_repl
         }
     }
 
-    let mut has_loosen: bool = false;
+    let has_loosen: bool = has_rule(&report, "BASELINE_LOOSENED");
     let mut fi: usize = 0;
-    while fi < report.findings.len() {
-        if str_eq(report.findings[fi].rule.as_str(), "BASELINE_LOOSENED") {
-            has_loosen = true;
-        }
-        fi = fi + 1;
-    }
     if approved && has_loosen && !added_debt_has_loosen_reason(&debt_added) {
         approved = false;
         report.approved = false;
@@ -476,7 +381,6 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_repl
         report.notes.push(strutil.copy_str("approval rejected: a loosening needs a Reason on a LOOSENED debt-log entry. Run 'pawl update --loosen --reason \"why\"'."));
     }
     if approved {
-        fi = 0;
         while fi < report.findings.len() {
             if str_eq(report.findings[fi].severity.as_str(), "block") {
                 report.findings[fi].severity = strutil.copy_str("approved");

@@ -4,7 +4,12 @@ mod glob;
 mod baseline;
 mod junit;
 mod sha256;
-mod regex_lite;
+mod regex;
+mod pyscan;
+mod baseline_diff;
+mod metrics;
+mod runner_config;
+mod toml_lite;
 mod config;
 mod check;
 mod effects;
@@ -83,7 +88,7 @@ fn test_config_demo() {
 }
 
 fn test_regex_metric() {
-    let n: i32 = regex_lite.count_lines("^\\S+:\\d+:\\d+: T001 ", "calc/__init__.py:18:5: T001 # TODO: x\nnope\n");
+    let n: i32 = regex.count_lines("^\\S+:\\d+:\\d+: T001 ", "calc/__init__.py:18:5: T001 # TODO: x\nnope\n");
     expect(n == 1, "count-regex");
 }
 
@@ -192,6 +197,14 @@ fn test_skip_signals() {
     expect(!scan_has("it('adds', () => { expect(1).toBe(1) })", "JS skip/only"), "plain it");
 }
 
+fn test_skip_word_boundaries() {
+    expect(!scan_has("sys.exit(1)", "JS skip/focus"), "exit is not xit");
+    expect(!scan_has("benefit(1)", "JS skip/focus"), "benefit is not fit");
+    expect(!scan_has("start.Skipped()", "Go t.Skip"), "a longer name is not t.Skip");
+    expect(scan_has("  xit('x', f)", "JS skip/focus"), "xit");
+    expect(scan_has("pytestmark = pytest.mark.slow", "module-level pytest marker"), "pytestmark");
+}
+
 fn test_debt_reason() {
     let mut blank: Vec<String> = Vec.new();
     blank.push(strutil.copy_str("## 2026-12-07: update (LOOSENED)"));
@@ -220,7 +233,147 @@ fn test_ci_bypass_messages() {
     expect(strutil.contains(trust.ci_bypass_message(false, true).as_str(), "pawl-approved") || strutil.contains(trust.ci_bypass_message(true, false).as_str(), "pawl-approved"), "label mentioned");
 }
 
+fn test_raw_bytes() {
+    let src: &str = "caf\u{e9} \u{20ac}";
+    let copied: String = strutil.substr(src, 0, src.as_bytes().len());
+    expect(copied.len() == 9, "bytes are not re-encoded");
+    expect(str_eq(copied.as_str(), src), "byte copy is exact");
+    let doc: json.JsonDoc = json.parse("\"caf\\u00e9 \\u20ac \\ud83d\\ude00\"");
+    expect(str_eq(json.text_of(&doc, doc.root).as_str(), "caf\u{e9} \u{20ac} \u{1f600}"), "json unicode escapes");
+    expect(!json.parse("\"\\uZZZZ\"").ok, "bad unicode escape rejected");
+}
+
+fn finds(pattern: &str, text: &str, count: i32, last: &str) {
+    let re: regex.Regex = regex.compile(pattern);
+    expect(re.ok, pattern);
+    let mut got: String = String.new();
+    expect(regex.find_all(&re, text, &mut got) == count, pattern);
+    expect(count == 0 || str_eq(got.as_str(), last), pattern);
+}
+
+fn test_regex() {
+    finds("a(\\d+)b", "a1b a22b", 2, "22");
+    finds("x*", "axx", 3, "");            // re.findall: '', 'xx', ''
+    finds("(a|ab)(c|bcd)", "abcd", 1, "a");
+    finds("(?:ab){2,3}", "abababab", 1, "ababab");
+    finds("a.*?c", "abcabc", 2, "abc");
+    finds("^\\w+$", "one\ntwo\n", 2, "two");
+    finds("[^\\s,]+", "a, b", 2, "b");
+    finds("\\bcat\\b", "concat cat", 1, "cat");
+    finds("(a*)*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", 0, "");
+    finds("a{,2}b", "aaab", 1, "aab");
+    finds("a{x", "a{x", 1, "a{x");
+    expect(!regex.compile("(?=a)").ok, "lookahead is refused, not ignored");
+    expect(!regex.compile("(a").ok, "unclosed group");
+    expect(!regex.compile("a**").ok, "double repeat");
+    expect(!regex.compile("[a").ok, "unclosed set");
+    expect(!regex.compile("\\1").ok, "back reference");
+}
+
+fn test_pyscan() {
+    let src: &str = "class A:\n    def test_x(\n        self,\n    ):\n        \"\"\"pawl: contract\n        rule\"\"\"\n        s = 'def test_x(): pass'\n    def test_x(self): 'pawl: contract'\nif 1:\n    def test_y(): pass\ndef test_y(): pass\n";
+    let m: pyscan.Module = pyscan.scan(src);
+    expect(m.defs.len() == 5, "five definitions");
+    expect(str_eq(m.defs[1].qualname.as_str(), "A.test_x"), "qualified name");
+    expect(m.defs[1].has_doc, "docstring after a multi-line signature");
+    expect(m.defs[2].has_doc, "docstring on the def line");
+    expect(!m.defs[3].direct, "a def under if is conditional");
+    let dup: Vec<String> = pyscan.shadowed_tests(src);
+    expect(dup.len() == 1 && str_eq(dup[0].as_str(), "A.test_x"), "one shadowed test");
+}
+
+fn junit_ok(xml: &str) -> bool {
+    junit.parse(xml, true).ok
+}
+
+fn test_junit_fails_closed() {
+    let case: &str = "<testcase classname=\"t\" name=\"a\" file=\"t.py\"/>";
+    let whole: String = strutil.cat("<testsuites><testsuite failures=\"0\">", case, "</testsuite></testsuites>");
+    expect(junit_ok(whole.as_str()), "whole report");
+    expect(!junit_ok(strutil.substr(whole.as_str(), 0, whole.len() - 13).as_str()), "truncated report");
+    expect(!junit_ok(strutil.cat("<testsuite failures=\"1\">", case, "</testsuite>").as_str()), "summary disagrees");
+    expect(!junit_ok("<html></html>"), "wrong root");
+    expect(!junit_ok(""), "empty report");
+    expect(!junit_ok("<testsuite><testcase name=\"a\" file=\"t.py\"></testsuite>"), "mismatched tags");
+    let j: junit.JunitResult = junit.parse("<testsuite><testcase classname=\"t\" name=\"x&lt;y&#233;\" file=\"t.py\"><system-out>&lt;failure</system-out></testcase></testsuite>", true);
+    expect(str_eq(j.ids[0].as_str(), "t.py::x<y\u{e9}") && str_eq(j.outcomes[0].as_str(), "passed"), "entities");
+}
+
+fn test_toml() {
+    let td: toml_lite.TomlDoc = toml_lite.parse("a = 'x\\y'\n[tool.pytest.ini_options]\naddopts = \"-q\"\n[[s]]\nn = 1\n[[s]]\nn = 2 # two\n");
+    expect(td.ok, "toml parses");
+    expect(str_eq(json.dump(&td.json, td.json.root).as_str(), "{\"a\":\"x\\\\y\",\"s\":[{\"n\":1},{\"n\":2}],\"tool\":{\"pytest\":{\"ini_options\":{\"addopts\":\"-q\"}}}}"), "toml tree");
+    expect(!toml_lite.parse("a = 1\na = 2\n").ok, "duplicate key");
+    expect(!toml_lite.parse("[a]\n[a]\n").ok, "duplicate table");
+    expect(!toml_lite.parse("a = tomato\n").ok, "bare word");
+    expect(!toml_lite.parse("a = 1 b = 2\n").ok, "two keys on a line");
+}
+
+fn test_metrics() {
+    let miss: metrics.Reading = metrics.extract_value("regex:n=(\\d+)", "none", "", "m");
+    expect(!miss.ok, "no match is an error, not 0");
+    let neg: metrics.Reading = metrics.extract_value("regex:n=(-?\\d+)", "n=-2", "", "m");
+    expect(neg.ok && neg.value == 0.0 - 2.0, "negative values are values");
+    expect(metrics.extract_value("json:a.1", "{\"a\":[1,7]}", "", "m").value == 7.0, "json path");
+    expect(!metrics.extract_value("json:a", "{\"a\":true}", "", "m").ok, "json bool");
+}
+
+fn bl(body: &str) -> String {
+    strutil.cat("{\"pawl_baseline\":1,\"suites\":{\"t\":{\"failures\":0,\"failing_ids\":[],\"collected\":2,\"identity\":\"ids\",\"confirmed_orders\":2,\"collected_ids\":[\"a\",\"b\"],\"skipped_ids\":[]}},", body, "}")
+}
+
+fn loosens(base: &str, head: &str) -> bool {
+    baseline_diff.classify(true, bl(base).as_str(), true, bl(head).as_str()).loosened.len() > 0
+}
+
+fn test_baseline_diff() {
+    let m1: &str = "\"metrics\":{\"m\":{\"value\":3,\"direction\":\"down\"}}";
+    expect(!loosens(m1, m1), "no change");
+    expect(loosens(m1, "\"metrics\":{\"m\":{\"value\":4,\"direction\":\"down\"}}"), "metric raised");
+    expect(!loosens(m1, "\"metrics\":{\"m\":{\"value\":2,\"direction\":\"down\"}}"), "metric lowered");
+    expect(loosens(m1, "\"metrics\":{}"), "metric removed");
+    let q: &str = "\"quarantine\":[{\"suite\":\"t\",\"id\":\"a\",\"reason\":\"r\",\"expires\":\"2026-12-30\"}]";
+    let shorter: &str = "\"quarantine\":[{\"suite\":\"t\",\"id\":\"a\",\"reason\":\"r\",\"expires\":\"2026-12-29\"}]";
+    expect(loosens("\"quarantine\":[]", q), "quarantine added");
+    expect(!loosens(q, shorter), "quarantine shortened");
+    expect(loosens(shorter, q), "quarantine extended");
+}
+
+fn test_stricter() {
+    let a: baseline.Baseline = baseline.parse_baseline(bl("\"metrics\":{\"m\":{\"value\":3,\"direction\":\"down\"}}").as_str(), "a");
+    let mut b: baseline.Baseline = baseline.clone(&a);
+    b.suites[0].failing_ids.push(strutil.copy_str("a"));
+    b.suites[0].collected_ids = Vec.new();
+    b.suites[0].collected = 0;
+    b.metrics[0].value = 9.0;
+    let s: baseline.Baseline = baseline.stricter(&a, &b);
+    expect(s.suites[0].failing_ids.len() == 0, "a branch cannot excuse a failure");
+    expect(s.suites[0].collected == 2 && s.suites[0].collected_ids.len() == 2, "a branch cannot drop tests");
+    expect(s.metrics[0].value == 3.0, "a branch cannot raise a metric");
+}
+
+fn test_sets() {
+    let a: Vec<String> = strutil.split_char("d b a c b", 32);
+    let mut s: Vec<String> = strutil.clone_vec(&a);
+    strutil.sort_strings(&mut s);
+    expect(str_eq(s[0].as_str(), "a") && str_eq(s[2].as_str(), "b") && str_eq(s[4].as_str(), "d"), "sorted");
+    let left: Vec<String> = strutil.minus(&a, &strutil.split_char("b x", 32));
+    expect(left.len() == 3 && str_eq(left[0].as_str(), "d"), "minus keeps order");
+    expect(strutil.intersect(&a, &left).len() == 3, "intersect");
+    let two: junit.JunitResult = junit.parse("<testsuite><testcase name=\"a\" file=\"t.py\"/><testcase name=\"b\" file=\"t.py\"/><testcase name=\"a\" file=\"t.py\"><error/></testcase></testsuite>", true);
+    expect(two.ids.len() == 2 && str_eq(two.outcomes[0].as_str(), "failed") && str_eq(two.outcomes[1].as_str(), "passed"), "a teardown error fails the test");
+}
+
 fn main() -> i32 {
+    test_sets();
+    test_raw_bytes();
+    test_regex();
+    test_pyscan();
+    test_junit_fails_closed();
+    test_toml();
+    test_metrics();
+    test_baseline_diff();
+    test_stricter();
     test_json_nested();
     test_json_reject();
     test_glob();
@@ -236,6 +389,7 @@ fn main() -> i32 {
     test_approvers_parse();
     test_workflow_lint();
     test_skip_signals();
+    test_skip_word_boundaries();
     test_debt_reason();
     test_fix_strings();
     test_ci_bypass_messages();

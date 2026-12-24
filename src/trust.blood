@@ -3,7 +3,6 @@
 mod strutil;
 mod json;
 mod effects;
-mod config;
 
 pub fn env_flag(name: &str) -> bool / {effects.Env} {
     let mut val: String = String.new();
@@ -17,9 +16,9 @@ pub fn env_flag(name: &str) -> bool / {effects.Env} {
     while i < b.len() {
         let c: u8 = b[i];
         if c >= 65 && c <= 90 {
-            low.push((c + 32) as char);
+            strutil.push_byte(&mut low, c + 32);
         } else {
-            low.push(c as char);
+            strutil.push_byte(&mut low, c);
         }
         i = i + 1;
     }
@@ -56,10 +55,6 @@ fn json_str(doc: &json.JsonDoc, id: i32, key: &str) -> String {
     String.new()
 }
 
-fn json_obj(doc: &json.JsonDoc, id: i32, key: &str) -> i32 {
-    json.object_get(doc, id, key)
-}
-
 fn labels_contain(doc: &json.JsonDoc, pr: i32, label: &str) -> bool {
     let labels: i32 = json.object_get(doc, pr, "labels");
     if labels < 0 || json.kind_of(doc, labels) != 4 {
@@ -78,24 +73,54 @@ fn labels_contain(doc: &json.JsonDoc, pr: i32, label: &str) -> bool {
     false
 }
 
-fn ends_with_bot(actor: &str) -> bool {
-    strutil.ends_with(actor, "[bot]")
-}
-
-pub struct LabelApproval {
+// A human approval of a gate change, bound to one commit.
+pub struct Approval {
     ok: bool,
+    source: String,   // "flag" or "label"
+    label: String,
     sha: String,
     actor: String,
-    note: String,
+    actor_type: String,
+    event: String,
+    run_id: String,
+    pr: String,
+    note: String,     // why a label on the pull request does not approve
 }
 
-fn no_approval(note: &str) -> LabelApproval {
-    LabelApproval {
-        ok: false,
-        sha: String.new(),
-        actor: String.new(),
+pub fn no_approval(note: &str) -> Approval {
+    Approval {
+        ok: false, source: String.new(), label: String.new(), sha: String.new(), actor: String.new(),
+        actor_type: String.new(), event: String.new(), run_id: String.new(), pr: String.new(),
         note: strutil.copy_str(note),
     }
+}
+
+pub fn flag_approval(root: &str) -> Approval / {effects.Git} {
+    let mut shas: Vec<String> = Vec.new();
+    let mut a: Approval = no_approval("");
+    a.ok = true;
+    a.source = strutil.copy_str("flag");
+    if checked_out(root, &mut shas) { a.sha = strutil.copy_string(&shas[0]); }
+    a
+}
+
+pub fn describe(a: &Approval) -> String {
+    let short: String = strutil.substr(a.sha.as_str(), 0, 12);
+    if str_eq(a.source.as_str(), "flag") {
+        return strutil.cat("approved by --approved at commit ", short.as_str(), "");
+    }
+    let mut out: String = strutil.cat("approved by label '", a.label.as_str(), "' applied by ");
+    out.push_str(a.actor.as_str());
+    out.push_str(" at commit ");
+    out.push_str(short.as_str());
+    out
+}
+
+// "label '<name>'<rest>": every refusal names the label it is about.
+fn refused(label: &str, rest: &str) -> Approval {
+    let mut note: String = strutil.cat("label '", label, "'");
+    note.push_str(rest);
+    no_approval(note.as_str())
 }
 
 fn checked_out(root: &str, shas: &mut Vec<String>) -> bool / {effects.Git} {
@@ -121,106 +146,59 @@ fn checked_out(root: &str, shas: &mut Vec<String>) -> bool / {effects.Git} {
     true
 }
 
-pub fn label_approval(cfg: &config.Config, root: &str) -> LabelApproval / {effects.Fs, effects.Env, effects.Git} {
+// The label counts only in the run that applying it triggered, and only for the
+// commit it was applied at. Each check below is one way that can be false.
+pub fn label_approval(root: &str, label: &str, approvers: &Vec<String>, refuse_pr_author: bool) -> Approval / {effects.Fs, effects.Env, effects.Git} {
     let mut event_path: String = String.new();
-    if !perform effects.Env.get("GITHUB_EVENT_PATH", &mut event_path) {
-        return no_approval("");
-    }
-    if event_path.len() == 0 || !perform effects.Fs.is_file(event_path.as_str()) {
-        return no_approval("");
-    }
+    if !perform effects.Env.get("GITHUB_EVENT_PATH", &mut event_path) { return no_approval(""); }
+    if event_path.len() == 0 || !perform effects.Fs.is_file(event_path.as_str()) { return no_approval(""); }
     let mut text: String = String.new();
-    if perform effects.Fs.read(event_path.as_str(), &mut text) != 0 {
-        return no_approval("");
-    }
+    if perform effects.Fs.read(event_path.as_str(), &mut text) != 0 { return no_approval(""); }
     let doc: json.JsonDoc = json.parse(text.as_str());
-    if !doc.ok || json.kind_of(&doc, doc.root) != 5 {
-        return no_approval("");
-    }
-    let pr: i32 = json_obj(&doc, doc.root, "pull_request");
+    if !doc.ok || json.kind_of(&doc, doc.root) != 5 { return no_approval(""); }
+    let pr: i32 = json.object_get(&doc, doc.root, "pull_request");
+    let sender: i32 = json.object_get(&doc, doc.root, "sender");
     let action: String = json_str(&doc, doc.root, "action");
-    let label_obj: i32 = json_obj(&doc, doc.root, "label");
-    let applied: String = if label_obj >= 0 { json_str(&doc, label_obj, "name") } else { String.new() };
-    let sender: i32 = json_obj(&doc, doc.root, "sender");
-    let actor: String = if sender >= 0 { json_str(&doc, sender, "login") } else { String.new() };
-    let actor_type: String = if sender >= 0 { json_str(&doc, sender, "type") } else { String.new() };
-    let label: String = strutil.copy_string(&cfg.approval_label);
-    if str_eq(action.as_str(), "unlabeled") && str_eq(applied.as_str(), label.as_str()) {
-        let mut note: String = strutil.copy_str("label '");
-        note.push_str(label.as_str());
-        note.push_str("' was removed by ");
-        if actor.len() > 0 { note.push_str(actor.as_str()); } else { note.push_str("unknown"); }
-        note.push_str(": approval revoked; this run is not approved");
-        return no_approval(note.as_str());
+    let applied: String = json_str(&doc, json.object_get(&doc, doc.root, "label"), "name");
+    let actor: String = json_str(&doc, sender, "login");
+    let actor_type: String = json_str(&doc, sender, "type");
+    if str_eq(action.as_str(), "unlabeled") && str_eq(applied.as_str(), label) {
+        let who: String = if actor.len() > 0 { strutil.copy_string(&actor) } else { strutil.copy_str("unknown") };
+        return refused(label, strutil.cat(" was removed by ", who.as_str(), ": approval revoked; this run is not approved").as_str());
     }
-    if pr < 0 || json.kind_of(&doc, pr) != 5 {
-        return no_approval("");
+    if !labels_contain(&doc, pr, label) { return no_approval(""); }
+    if !str_eq(action.as_str(), "labeled") || !str_eq(applied.as_str(), label) {
+        return refused(label, strutil.cat(" is on the pull request but did not trigger this run (event '", action.as_str(), "'); it approves only the commit it was applied at. Re-apply the label to approve the current commit.").as_str());
     }
-    if !labels_contain(&doc, pr, label.as_str()) {
-        return no_approval("");
-    }
-    if !str_eq(action.as_str(), "labeled") || !str_eq(applied.as_str(), label.as_str()) {
-        let mut note: String = strutil.copy_str("label '");
-        note.push_str(label.as_str());
-        note.push_str("' is on the pull request but did not trigger this run (event '");
-        note.push_str(action.as_str());
-        note.push_str("'); it approves only the commit it was applied at. Re-apply the label to approve the current commit.");
-        return no_approval(note.as_str());
-    }
-    let head: i32 = json_obj(&doc, pr, "head");
-    let head_sha: String = if head >= 0 { json_str(&doc, head, "sha") } else { String.new() };
+    let head_sha: String = json_str(&doc, json.object_get(&doc, pr, "head"), "sha");
     let mut shas: Vec<String> = Vec.new();
     checked_out(root, &mut shas);
-    let mut matched: bool = false;
-    let mut i: usize = 0;
-    while i < shas.len() {
-        if str_eq(shas[i].as_str(), head_sha.as_str()) {
-            matched = true;
-        }
-        i = i + 1;
-    }
-    if head_sha.len() == 0 || !matched {
-        let mut note: String = strutil.copy_str("label '");
-        note.push_str(label.as_str());
-        note.push_str("' was applied at a different commit. Re-apply the label to approve the current commit.");
-        return no_approval(note.as_str());
+    if head_sha.len() == 0 || !strutil.vec_contains(&shas, head_sha.as_str()) {
+        return refused(label, " was applied at a different commit. Re-apply the label to approve the current commit.");
     }
     if actor.len() == 0 {
-        let mut note: String = strutil.copy_str("label '");
-        note.push_str(label.as_str());
-        note.push_str("' has no recorded sender; an approval is never inferred from the label name alone");
-        return no_approval(note.as_str());
+        return refused(label, " has no recorded sender; an approval is never inferred from the label name alone");
     }
-    if str_eq(actor_type.as_str(), "Bot") || ends_with_bot(actor.as_str()) {
-        let mut note: String = strutil.copy_str("label '");
-        note.push_str(label.as_str());
-        note.push_str("' was applied by bot ");
-        note.push_str(actor.as_str());
-        note.push_str("; only a human approves");
-        return no_approval(note.as_str());
+    if str_eq(actor_type.as_str(), "Bot") || strutil.ends_with(actor.as_str(), "[bot]") {
+        return refused(label, strutil.cat(" was applied by bot ", actor.as_str(), "; only a human approves").as_str());
     }
-    if cfg.approvers.len() > 0 && !strutil.vec_contains(&cfg.approvers, actor.as_str()) {
-        let mut note: String = strutil.copy_str("label '");
-        note.push_str(label.as_str());
-        note.push_str("' was applied by ");
-        note.push_str(actor.as_str());
-        note.push_str(", who is not in guard.approvers");
-        return no_approval(note.as_str());
+    if approvers.len() > 0 && !strutil.vec_contains(approvers, actor.as_str()) {
+        return refused(label, strutil.cat(" was applied by ", actor.as_str(), ", who is not in guard.approvers").as_str());
     }
-    let user: i32 = json_obj(&doc, pr, "user");
-    let author: String = if user >= 0 { json_str(&doc, user, "login") } else { String.new() };
-    if cfg.refuse_pr_author && author.len() > 0 && str_eq(actor.as_str(), author.as_str()) {
-        let mut note: String = strutil.copy_str("label '");
-        note.push_str(label.as_str());
-        note.push_str("' was applied by the pull request author ");
-        note.push_str(actor.as_str());
-        note.push_str("; another human must approve");
-        return no_approval(note.as_str());
+    let author: String = json_str(&doc, json.object_get(&doc, pr, "user"), "login");
+    if refuse_pr_author && author.len() > 0 && str_eq(actor.as_str(), author.as_str()) {
+        return refused(label, strutil.cat(" was applied by the pull request author ", actor.as_str(), "; another human must approve").as_str());
     }
-    LabelApproval {
-        ok: true,
-        sha: head_sha,
-        actor: actor,
-        note: String.new(),
-    }
+    let mut a: Approval = no_approval("");
+    a.ok = true;
+    a.source = strutil.copy_str("label");
+    a.label = strutil.copy_str(label);
+    a.sha = head_sha;
+    a.actor = actor;
+    a.actor_type = actor_type;
+    perform effects.Env.get("GITHUB_EVENT_NAME", &mut a.event);
+    perform effects.Env.get("GITHUB_RUN_ID", &mut a.run_id);
+    let number: i32 = json.object_get(&doc, pr, "number");
+    if json.kind_of(&doc, number) == 2 { a.pr = json.text_of(&doc, number); }
+    a
 }

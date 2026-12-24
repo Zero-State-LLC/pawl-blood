@@ -53,7 +53,7 @@ pub fn run_preflight(cfg: &config.Config) -> String / {effects.Proc} {
             let mut k: i32 = 0;
             while k < n {
                 let loc: String = json.text_of(&doc, json.child_at(&doc, locs_id, k));
-                if !strutil.starts_with(loc.as_str(), want.as_str()) {
+                if !str_eq(loc.as_str(), want.as_str()) && !strutil.starts_with(loc.as_str(), strutil.join_slash(want.as_str(), "").as_str()) {
                     ok = false;
                 }
                 k = k + 1;
@@ -62,6 +62,17 @@ pub fn run_preflight(cfg: &config.Config) -> String / {effects.Proc} {
         if !ok {
             let mut m: String = strutil.copy_str("preflight: module does not resolve under expected path");
             return m;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < cfg.preflight_commands.len() {
+        let argv: Vec<String> = strutil.split_char(cfg.preflight_commands[i].as_str(), 31);
+        let mut out: String = String.new();
+        let mut err: String = String.new();
+        let empty: Vec<String> = Vec.new();
+        if perform effects.Proc.run(&argv, cfg.root.as_str(), 600, &empty, &mut out, &mut err) != 0 {
+            return strutil.cat("preflight command failed: ", strutil.replace_char(cfg.preflight_commands[i].as_str(), 31, 32).as_str(), "");
         }
         i = i + 1;
     }
