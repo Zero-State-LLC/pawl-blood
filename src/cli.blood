@@ -88,7 +88,7 @@ fn value(a: &Args, key: &str) -> String {
 }
 
 fn usage() {
-    println_str(strutil.cat("pawl-blood ", report.version().as_str(), ": Blood port of Pawl 0.6.0").as_str());
+    println_str(strutil.cat("pawl-blood ", report.version().as_str(), ": Blood port of Pawl 0.6.1").as_str());
     println_str("usage: pawl-blood check [--json] [--root PATH] [--trusted-ref REF] [--ci] [--lock | --no-lock] [--orders N] [--approved] [--bootstrap] [--skip-preflight]");
     println_str("       pawl-blood guard --base REF [--replay] [--json] [--root PATH] [--ci] [--approved] [--bootstrap]");
     println_str("       pawl-blood update [--loosen --reason TEXT] [--allow-order-dependent] [--json] [--root PATH] [--ci] [--skip-preflight]");

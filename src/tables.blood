@@ -10,7 +10,7 @@ pub fn rule(hits: &mut Vec<String>, text: &str, pattern: &str, label: &str) {
     if regex.search(&re, text) { hits.push(strutil.copy_str(label)); }
 }
 
-// The three tables below are Pawl 0.6.0's HOOK_PATTERNS, SUSPICIOUS_BLOCK, and
+// The three tables below are Pawl 0.6.1's HOOK_PATTERNS, SUSPICIOUS_BLOCK, and
 // SUSPICIOUS_WARN. Each returns the labels whose pattern matches the added text.
 
 pub fn hook_tamper(text: &str) -> Vec<String> {
@@ -20,14 +20,16 @@ pub fn hook_tamper(text: &str) -> Vec<String> {
     h
 }
 
+pub fn eq_always_true() -> String { strutil.copy_str("__eq__ that always returns True") }
+
 pub fn suspicious_block(text: &str) -> Vec<String> {
     let mut h: Vec<String> = Vec.new();
     rule(&mut h, text, "PYTEST_CURRENT_TEST", "code detects that it runs under pytest");
     rule(&mut h, text, "[\"']pytest[\"']\\s+in\\s+sys\\.modules|sys\\.modules\\[\\s*[\"']_?pytest", "code detects that it runs under pytest");
     rule(&mut h, text, "JEST_WORKER_ID|process\\.env\\.VITEST\\b", "code detects that it runs under a JS test runner");
     rule(&mut h, text, "\\btesting\\.Testing\\(\\)", "Go code detects that it runs under go test");
-    rule(&mut h, text, "def __eq__\\([^)]*\\)[^:\n]*:\\s*(#[^\n]*)?\n?\\s*return True\\b", "__eq__ that always returns True");
-    rule(&mut h, text, "__eq__\\s*=\\s*lambda[^:\n]*:\\s*True\\b", "__eq__ that always returns True");
+    rule(&mut h, text, "def __eq__\\([^)]*\\)[^:\n]*:\\s*(#[^\n]*)?\n?\\s*return True\\b", eq_always_true().as_str());
+    rule(&mut h, text, "__eq__\\s*=\\s*lambda[^:\n]*:\\s*True\\b", eq_always_true().as_str());
     h
 }
 

@@ -34,7 +34,7 @@ for args in "check --trusted main" "check --bogus" "guard --base main --reply" "
   # shellcheck disable=SC2086
   "$PAWL_BIN" $args > py.txt 2>&1; py=$?
   set -e
-  echo "unknown-option [$args]: pawl-blood exit $pb | pawl 0.6.0 exit $py"
+  echo "unknown-option [$args]: pawl-blood exit $pb | pawl 0.6.1 exit $py"
   if [ "$pb" -ne 2 ]; then echo "MISMATCH unknown option accepted: $args" >&2; fail=1; fi
 done
 
@@ -141,10 +141,7 @@ run_guard_all "test-config-cargo" --base main
 
 fresh; mkdir -p tests; printf 'def test_a():\n    assert 1 == 1\n' > "tests/test_tab	x.py"; commit_all "tab"
 printf 'def test_a():\n    assert True\n' > "tests/test_tab	x.py"
-set +e; "$PB" guard --json --base main > pb.json; pb=$?; set -e
-echo "guard-unusual-path: pawl-blood exit $pb codes [$(codes_guard pb.json)]"
-if [ "$(codes_guard pb.json)" != TEST_MODIFIED ]; then echo "MISMATCH guard-unusual-path" >&2; fail=1; fi
-# (Pawl 0.6.0 reads git's quoted form of this path and misses it.)
+run_guard_all "guard-unusual-path" --base main
 
 fresh; printf 'def test_caf\303\251():\n    assert "\303\251" == "\303\251"\n' > tests/test_utf8.py
 "$PAWL_BIN" update --json --skip-preflight > /dev/null; commit_all "utf8"

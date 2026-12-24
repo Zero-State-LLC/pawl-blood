@@ -21,7 +21,7 @@ env:
   BLOOD_RUNTIME_SHA256: "b46bfbc68f268cec4dd4fd26ea4fe9772cf435adc4cfe4d52c75d0a9ffe91ae0"
   BLOOD_ROOT: /tmp/pawl-blood-deps/blood
   BLOOD_RUST_RUNTIME: /tmp/pawl-blood-deps/blood/bootstrap/libblood_runtime_blood.a
-  PAWL_ORACLE_COMMIT: "beff5e371a369301fb0077150402e94cd6e0ab98"
+  PAWL_ORACLE_COMMIT: "5081cd647c80bbc4648b6c170a6c0e4ff68b7a8d"
   PAWL_SRC: /tmp/pawl-blood-deps/pawl
 
 jobs:
@@ -95,17 +95,7 @@ jobs:
           echo "$BLOOD_SEED_SHA256  $BLOOD_ROOT/bootstrap/seed" | sha256sum -c -
           echo "$BLOOD_RUNTIME_SHA256  $BLOOD_ROOT/bootstrap/libblood_runtime_blood.a" | sha256sum -c -
 
-      - name: Install Pawl 0.6.0 oracle
-        run: |
-          uv venv --python 3.12 "$RUNNER_TEMP/venv"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-          uv pip install --python "$RUNNER_TEMP/venv/bin/python" "pawl-gate==0.6.0" "pytest==9.1.1"
-          "$RUNNER_TEMP/venv/bin/pawl" --version
-          "$RUNNER_TEMP/venv/bin/python" -m pytest --version
-          command -v python
-          python --version
-
-      - name: Fetch Pawl 0.6.0 demo sources
+      - name: Fetch Pawl 0.6.1 sources
         run: |
           need_fetch=0
           if [ ! -d "$PAWL_SRC/examples/demo" ]; then
@@ -123,6 +113,16 @@ jobs:
           test "$(git -C "$PAWL_SRC" rev-parse HEAD)" = "$PAWL_ORACLE_COMMIT"
           test -d "$PAWL_SRC/examples/demo"
 
+      - name: Install Pawl 0.6.1 oracle
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" "$PAWL_SRC" "pytest==9.1.1"
+          "$RUNNER_TEMP/venv/bin/pawl" --version
+          "$RUNNER_TEMP/venv/bin/python" -m pytest --version
+          command -v python
+          python --version
+
       - name: Build pawl-blood
         run: ./scripts/build.sh
 
@@ -132,5 +132,5 @@ jobs:
       - name: Mutation harness
         run: ./scripts/mutate_rules.py
 
-      - name: Differential harness vs Pawl 0.6.0
+      - name: Differential harness vs Pawl 0.6.1
         run: ./tests/diff/run_diff.sh

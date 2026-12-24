@@ -45,6 +45,12 @@ MUTATIONS = [
      "delta == 0 - 1", "delta == 0 - 7"),
     ("CI skips the CI-only suite", "check.blood",
      "cfg.suites[si].ci_only && !ci", "cfg.suites[si].ci_only"),
+    (".gitattributes hides a diff", "gitutil.blood",
+     'args.push(strutil.copy_str("--text"));', ""),
+    ("an edited __eq__ passes", "guard.blood",
+     "if equal.len() > 0 {", "if equal.len() > 99 {"),
+    ("test __init__ code passes", "guard.blood",
+     "if code.len() > 0 {", "if code.len() > 99 {"),
 ]
 
 

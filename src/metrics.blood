@@ -69,6 +69,7 @@ fn json_value(path: &str, stdout: &str, name: &str) -> Reading {
         i = i + 1;
     }
     if json.kind_of(&doc, at) != 2 { return failed(name, "JSON value is not a number"); }
+    if !strutil.is_finite(json.as_f64(&doc, at)) { return failed(name, "value is not finite"); }
     reading(json.as_f64(&doc, at))
 }
 
@@ -98,6 +99,7 @@ pub fn extract_value(extract: &str, stdout: &str, stderr: &str, name: &str) -> R
     if n == 0 { return failed(name, "pattern matched nothing"); }
     let value: String = strutil.trim(last.as_str());
     if !strutil.is_number(value.as_str()) { return failed(name, "the matched text is not a number"); }
+    if !strutil.is_finite(strutil.parse_f64(value.as_str())) { return failed(name, "value is not finite"); }
     reading(strutil.parse_f64(value.as_str()))
 }
 

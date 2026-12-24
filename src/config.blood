@@ -72,6 +72,9 @@ pub fn default_protected() -> Vec<String> {
     v.push(strutil.copy_str("**/conftest.py"));
     v.push(strutil.copy_str("pytest.ini"));
     v.push(strutil.copy_str("**/pytest.ini"));
+    v.push(strutil.copy_str("**/.pytest.ini"));
+    v.push(strutil.copy_str("**/pytest.toml"));
+    v.push(strutil.copy_str("**/.pytest.toml"));
     v.push(strutil.copy_str("pyproject.toml"));
     v.push(strutil.copy_str("**/pyproject.toml"));
     v.push(strutil.copy_str("package.json"));
@@ -242,7 +245,7 @@ fn int_field(doc: &json.JsonDoc, obj: i32, key: &str, default: i32, min: i32, c:
 fn number_field(doc: &json.JsonDoc, obj: i32, key: &str, default: f64, c: &mut Config, where_: &str) -> f64 {
     let id: i32 = json.object_get(doc, obj, key);
     if id < 0 { return default; }
-    if json.kind_of(doc, id) != 2 || json.as_f64(doc, id) < 0.0 { wrong(c, where_, key, "a number of at least 0"); }
+    if json.kind_of(doc, id) != 2 || json.as_f64(doc, id) < 0.0 || !strutil.is_finite(json.as_f64(doc, id)) { wrong(c, where_, key, "a number of at least 0"); }
     json.as_f64(doc, id)
 }
 

@@ -89,22 +89,43 @@ fn matches_path(path: &str, rel: &str, patterns: &Vec<String>) -> bool {
     glob.matches_any(path, patterns)
 }
 
+// Two states: in a file header until the first "@@", then in hunks until the next
+// "diff" line. Only a header has "---" and "+++" file lines; inside a hunk,
+// "--- x" is the removed line "-- x".
 fn split_diff(diff: &str, removed: &mut Vec<String>, added: &mut Vec<String>) {
-    let lines: Vec<String> = strutil.split_lines(diff);
+    let lines: Vec<String> = strutil.split_char(diff, 10);
+    let mut in_hunk: bool = false;
     let mut i: usize = 0;
     while i < lines.len() {
         let line = lines[i].as_str();
-        if strutil.starts_with(line, "---") || strutil.starts_with(line, "+++") || strutil.starts_with(line, "@@") || strutil.starts_with(line, "diff ") || strutil.starts_with(line, "index ") {
-            i = i + 1;
-            continue;
-        }
-        if strutil.starts_with(line, "-") {
-            removed.push(strutil.substr(line, 1, line.as_bytes().len()));
-        } else if strutil.starts_with(line, "+") {
-            added.push(strutil.substr(line, 1, line.as_bytes().len()));
+        let mut end: usize = line.as_bytes().len();
+        if strutil.ends_with(line, "\r") { end = end - 1; }
+        if strutil.starts_with(line, "@@") {
+            in_hunk = true;
+        } else if strutil.starts_with(line, "diff ") {
+            in_hunk = false;
+        } else if in_hunk && strutil.starts_with(line, "-") {
+            removed.push(strutil.substr(line, 1, end));
+        } else if in_hunk && strutil.starts_with(line, "+") {
+            added.push(strutil.substr(line, 1, end));
         }
         i = i + 1;
     }
+}
+
+// A comment-only line. A Rust attribute (#[should_panic]) is code.
+fn is_comment(line: &str) -> bool {
+    if strutil.starts_with(line, "#[") || strutil.starts_with(line, "#![") { return false; }
+    strutil.starts_with(line, "#") || strutil.starts_with(line, "//")
+}
+
+fn any_text(lines: &Vec<String>) -> bool {
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if strutil.trim(lines[i].as_str()).len() > 0 { return true; }
+        i = i + 1;
+    }
+    false
 }
 
 fn meaningful(lines: &Vec<String>) -> Vec<String> {
@@ -112,7 +133,7 @@ fn meaningful(lines: &Vec<String>) -> Vec<String> {
     let mut i: usize = 0;
     while i < lines.len() {
         let t: String = strutil.trim(lines[i].as_str());
-        if t.len() > 0 && !strutil.starts_with(t.as_str(), "#") && !strutil.starts_with(t.as_str(), "//") {
+        if t.len() > 0 && !is_comment(t.as_str()) {
             out.push(strutil.copy_string(&lines[i]));
         }
         i = i + 1;
@@ -258,11 +279,23 @@ fn check_file(r: &mut GuardReport, cfg: &config.Config, c: &contracts.Change, re
         }
     }
     if is_python { add_all(r, "HOOK_TAMPER", "block", path, "added ", &tables.hook_tamper(text.as_str())); }
-    if str_eq(status, "M") && runner_config.changed(path, c.base_text.as_str(), c.head_text.as_str()) {
+    if runner_config.changed(path, status, c.base_text.as_str(), c.head_text.as_str()) {
         add_finding(r, "TEST_CONFIG_CHANGED", "block", path, "test runner or coverage settings changed");
     }
+    if is_test && !str_eq(status, "D") && str_eq(strutil.basename(path).as_str(), "__init__.py") {
+        let code: Vec<String> = strutil.minus(&pyscan.import_code(c.head_text.as_str()), &pyscan.import_code(c.base_text.as_str()));
+        if code.len() > 0 {
+            add_finding(r, "TEST_CONFIG_CHANGED", "block", path, "a test package __init__ runs new code before the tests");
+        }
+    }
     if !is_test && !str_eq(status, "D") {
-        add_all(r, "SUSPICIOUS_CODE", "block", path, "", &tables.suspicious_block(text.as_str()));
+        let mut labels: Vec<String> = tables.suspicious_block(text.as_str());
+        // The added lines alone do not show a changed body under an old header.
+        if is_python && !strutil.vec_contains(&labels, tables.eq_always_true().as_str()) {
+            let equal: Vec<String> = strutil.minus(&pyscan.always_equal(c.head_text.as_str()), &pyscan.always_equal(c.base_text.as_str()));
+            if equal.len() > 0 { labels.push(tables.eq_always_true()); }
+        }
+        add_all(r, "SUSPICIOUS_CODE", "block", path, "", &labels);
         let severity: String = strutil.copy_str(if cfg.fail_on_suspicious { "block" } else { "warn" });
         add_all(r, "SUSPICIOUS_CODE", severity.as_str(), path, "", &tables.suspicious_warn(text.as_str()));
     }
@@ -345,7 +378,8 @@ pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_repl
             check_baseline(&mut report, cfg, c, today_days);
         } else if str_eq(rel, cfg.debt_log.as_str()) {
             debt_added = added;
-            if meaningful(&removed).len() > 0 {
+            // Every line counts: a heading carries the (LOOSENED) mark.
+            if any_text(&removed) {
                 add_finding(&mut report, "DEBT_LOG_REWRITTEN", "block", path, "the debt log is append-only");
             } else {
                 add_finding(&mut report, "DEBT_LOG_CHANGED", "info", path, "debt log updated");

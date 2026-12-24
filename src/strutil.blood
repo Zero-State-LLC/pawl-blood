@@ -444,6 +444,11 @@ pub fn parse_f64(text: &str) -> f64 {
     if neg { 0.0 - n } else { n }
 }
 
+// False for infinity and NaN: a digit string can be too large for a double.
+pub fn is_finite(n: f64) -> bool {
+    n - n == 0.0
+}
+
 // True for what Python's float() accepts here: [+-]digits[.digits][e[+-]digits].
 pub fn is_number(text: &str) -> bool {
     let b = text.as_bytes();

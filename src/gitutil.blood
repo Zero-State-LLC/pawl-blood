@@ -80,7 +80,13 @@ pub fn changed_files(root: &str, base: &str, statuses: &mut Vec<String>, paths: 
 
 pub fn diff_text(root: &str, base: &str, path: &str, out: &mut String) -> i32 / {effects.Git} {
     let mut args: Vec<String> = Vec.new();
+    // The branch owns .gitattributes, and `*.py -diff` would empty this diff.
+    // --text and the --no flags make git print the lines whatever it says.
+    args.push(strutil.copy_str("--literal-pathspecs"));
     args.push(strutil.copy_str("diff"));
+    args.push(strutil.copy_str("--text"));
+    args.push(strutil.copy_str("--no-ext-diff"));
+    args.push(strutil.copy_str("--no-textconv"));
     args.push(strutil.copy_str("--no-renames"));
     args.push(strutil.copy_str("-U0"));
     args.push(strutil.copy_str(base));

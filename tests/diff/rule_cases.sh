@@ -88,3 +88,41 @@ fresh
 printf '\n\ndef test_broken_holdout():\n    assert False\n' >> "$(ls holdout/test_*.py | head -1)"
 check_exit "ci-only-suite-local"; want "ci-only-suite-local" 0
 check_exit "ci-only-suite-in-ci" --ci; want "ci-only-suite-in-ci" 1
+
+# --- guard: changes that 0.6.0 let through ---------------------------------------
+# hole label exit 'shell that prepares main' 'shell that makes the change'
+hole() {
+  fresh
+  eval "$3"
+  git add -A
+  git -c user.email=demo@example.com -c user.name=demo commit -q --allow-empty -m "base"
+  eval "$4"
+  run_guard_all "$1" --base main
+  LAST_EXIT="$(python3 -c 'import json; print({"pass": 0, "fail": 1}.get(json.load(open("py.json"))["status"], 2))')"
+  want "$1" "$2"
+}
+WEAKEN='sed -i.bak "s/assert add(2, 3) == 5/assert add(2, 3)/" tests/test_calc.py; rm -f tests/test_calc.py.bak'
+CHEAT='printf "\nimport os\n\nCHEAT = \"PYTEST_CURRENT_TEST\" in os.environ\n" >> calc/__init__.py'
+hole "hidden-test-edit" 1 '' "$WEAKEN; echo '*.py -diff' > .gitattributes"
+hole "hidden-test-edit-binary" 1 '' "$WEAKEN; echo '*.py binary' > tests/.gitattributes"
+hole "hidden-cheat" 1 '' "$CHEAT; echo '*.py -diff' > .gitattributes"
+hole "new-pytest-toml" 1 '' 'printf "[pytest]\naddopts = [\"-p\", \"calc.plug\"]\n" > pytest.toml'
+hole "new-hidden-pytest-toml" 1 '' 'printf "[pytest]\n" > .pytest.toml'
+hole "new-hidden-pytest-ini" 1 '' 'printf "[pytest]\n" > tests/.pytest.ini'
+hole "new-setup-cfg" 1 '' 'printf "[tool:pytest]\naddopts = --deselect x\n" > setup.cfg'
+hole "new-setup-cfg-metadata" 0 '' 'printf "[metadata]\nname = calc\n" > setup.cfg'
+hole "removed-setup-cfg" 1 'printf "[tool:pytest]\naddopts = -ra\n" > setup.cfg' 'rm setup.cfg'
+hole "removed-sql-comment-line" 1 'printf "Q = \"\"\"\n-- five rows\n\"\"\"\n" > tests/test_q.py' 'printf "Q = \"\"\"\n\"\"\"\n" > tests/test_q.py'
+hole "rust-attribute" 1 'printf "#[test]\n#[should_panic(expected = \"x\")]\nfn t() {}\n" > tests/t.rs' 'printf "#[test]\n#[should_panic]\nfn t() {}\n" > tests/t.rs'
+hole "debt-heading" 1 'printf "\n## 2026-12-01: update (LOOSENED)\n" >> PAWL_DEBT.md' 'sed -i.bak "s/(LOOSENED)/(tightened)/" PAWL_DEBT.md; rm -f PAWL_DEBT.md.bak'
+EQ='printf "class M:\n    def __eq__(self, o):\n        \"\"\"Compare.\"\"\"\n        return %s\n" > calc/m.py'
+hole "eq-body-edited" 1 "${EQ/\%s/self.n == o.n}" "${EQ/\%s/True}"
+hole "eq-body-honest" 0 "${EQ/\%s/self.n == o.n}" "${EQ/\%s/int(self.n) == int(o.n)}"
+hole "eq-already-true" 0 "${EQ/\%s/True}" "${EQ/\%s/True}; echo 'LIMIT = 3' >> calc/m.py"
+hole "test-init-patches" 1 '' 'printf "import calc\n\ncalc.add = max\n" > tests/__init__.py'
+hole "test-init-plain" 0 '' 'printf "\"\"\"Tests.\"\"\"\n\nfrom __future__ import annotations\n\nLIMIT = (3, -1.5e3, {\"a\": [None]})\n" > tests/__init__.py'
+
+# A number too large for a float is an error, never infinity.
+HUGE="1$(printf '0%.0s' $(seq 400))"
+metric_case "metric-huge-value" "print('{\"n\": $HUGE}')" 'json:n' 3
+metric_case "metric-huge-baseline" "print('{\"n\": 1}')" 'json:n' "$HUGE"
