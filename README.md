@@ -45,7 +45,7 @@ export BLOOD_RUST_RUNTIME=$BLOOD_ROOT/bootstrap/libblood_runtime_blood.a
 
 ```bash
 ./scripts/test_unit.sh          # panic-based unit tests
-./scripts/mutate_rules.py       # breaks 14 gate rules; each must be noticed (needs the oracle below)
+./scripts/mutate_rules.py       # breaks 17 gate rules; each must be noticed (needs the oracle below)
 # Python Pawl 0.6.1 on PATH, plus pytest:
 ./tests/diff/run_diff.sh
 ```

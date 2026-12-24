@@ -12,6 +12,7 @@ mod runner_config;
 mod toml_lite;
 mod config;
 mod check;
+mod adapters_pytest;
 mod effects;
 mod handlers_mock;
 mod tables;
@@ -108,6 +109,21 @@ fn test_check_new_failure() {
     }
     expect(new_ids.len() == 1, "new failure detected");
     expect(str_eq(new_ids[0].as_str(), "new"), "new failure id");
+}
+
+fn test_summary_claims() {
+    expect(adapters_pytest.claims_failures("F.\n=== 1 failed, 5 passed in 0.1s ===\n", ""), "one failure");
+    expect(adapters_pytest.claims_failures("10 failed in 1s", ""), "ten failures");
+    expect(adapters_pytest.claims_failures("1 error in 1s", ""), "one error");
+    expect(adapters_pytest.claims_failures("0 failed, 2 errors in 1s", ""), "two errors");
+    expect(!adapters_pytest.claims_failures("6 passed, 1 skipped in 1s", ""), "all passed");
+    expect(!adapters_pytest.claims_failures("0 failed, 6 passed in 1s", ""), "zero is not a claim");
+    expect(!adapters_pytest.claims_failures("", ""), "no output");
+    // Only the last three lines count, and stderr comes after stdout.
+    expect(adapters_pytest.claims_failures("1 failed\r\na\r\nb\r\n", ""), "third line from the end");
+    expect(!adapters_pytest.claims_failures("1 failed\na\nb\nc\n", ""), "fourth line from the end");
+    expect(adapters_pytest.claims_failures("1 failed", "a\nb\n"), "stderr follows stdout");
+    expect(!adapters_pytest.claims_failures("1 failed", "a\nb\nc\n"), "stderr pushes the summary out");
 }
 
 fn has_pat(cfg: &config.Config, pat: &str) -> bool {
@@ -388,6 +404,7 @@ fn main() -> i32 {
     test_config_demo();
     test_regex_metric();
     test_check_new_failure();
+    test_summary_claims();
     test_default_protected();
     test_protected_configurable();
     test_approvers_parse();

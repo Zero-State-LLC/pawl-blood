@@ -1,5 +1,6 @@
 mod strutil;
 mod junit;
+mod regex;
 mod sys;
 mod effects;
 
@@ -45,13 +46,39 @@ pub fn order_label(index: i32) -> String {
     strutil.cat("random:", strutil.i64_to_string(index as i64).as_str(), "")
 }
 
+// The last `count` lines, split like Python's splitlines.
+fn last_lines(text: &str, count: i32) -> String {
+    let body: String = strutil.trim(text);
+    let b = body.as_bytes();
+    let mut seen: i32 = 0;
+    let mut i: usize = b.len();
+    while i > 0 {
+        let ch: u8 = b[i - 1];
+        let breaks: bool = (ch >= 10 && ch <= 13) || (ch >= 28 && ch <= 30);
+        let crlf: bool = ch == 13 && i < b.len() && b[i] == 10;
+        if breaks && !crlf { seen = seen + 1; }
+        if seen == count { return strutil.substr(body.as_str(), i, b.len()); }
+        i = i - 1;
+    }
+    strutil.copy_string(&body)
+}
+
+// True when pytest's own summary counts a failure or an error. The code under
+// test runs in the same process as the report writer and can empty the report,
+// so the two must agree. A pattern error counts as a claim: it fails closed.
+pub fn claims_failures(stdout: &str, stderr: &str) -> bool {
+    let both: bool = stdout.as_bytes().len() > 0 && stderr.as_bytes().len() > 0;
+    let output: String = strutil.cat(stdout, if both { "\n" } else { "" }, stderr);
+    regex.count_lines("[1-9]\\d* (?:failed|errors?)\\b", last_lines(output.as_str(), 3).as_str()) != 0
+}
+
 pub fn run_pytest(
     command: &Vec<String>,
     root: &str,
     cwd: &str,
     timeout: i32,
     order: &str
-) -> SuiteRun / {effects.Fs, effects.Proc} {
+) -> SuiteRun / {effects.Fs, effects.Proc, effects.Env} {
     let mut result: SuiteRun = SuiteRun {
         ids: Vec.new(),
         outcomes: Vec.new(),
@@ -107,6 +134,13 @@ pub fn run_pytest(
         perform effects.Fs.write(plugin_path.as_str(), plugin_source().as_str());
         let mut pp: String = strutil.copy_str("PYTHONPATH=");
         pp.push_str(tmp.as_str());
+        // Added in front of the caller's value: the first order sees that value too.
+        let mut existing: String = String.new();
+        perform effects.Env.get("PYTHONPATH", &mut existing);
+        if existing.len() > 0 {
+            pp.push_str(":");
+            pp.push_str(existing.as_str());
+        }
         env.push(pp);
         let mut ord: String = strutil.copy_str("PAWL_TEST_ORDER=");
         ord.push_str(order);
@@ -187,6 +221,11 @@ pub fn run_pytest(
     if (code == 1 || code == 2) && failing == 0 {
         result.ok = false;
         result.err = strutil.copy_str("pytest exited with failures but no failure was parsed");
+        return result;
+    }
+    if failing == 0 && claims_failures(out.as_str(), err.as_str()) {
+        result.ok = false;
+        result.err = strutil.copy_str("pytest summary reports failures that the report does not list");
         return result;
     }
     result

@@ -220,7 +220,7 @@ fn classify_suite(name: &str, prev: &baseline.SuiteBase, cur: &baseline.SuiteBas
     }
 }
 
-pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_out: &mut baseline.Baseline, today_days: i64, ci: bool) -> Delta / {effects.Fs, effects.Proc} {
+pub fn compute(cfg: &config.Config, old: &baseline.Baseline, has_old: bool, new_out: &mut baseline.Baseline, today_days: i64, ci: bool) -> Delta / {effects.Fs, effects.Proc, effects.Env} {
     let mut delta: Delta = empty_delta();
     new_out.ok = true;
     new_out.err = String.new();

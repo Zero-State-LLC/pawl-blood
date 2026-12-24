@@ -311,7 +311,7 @@ fn has_rule(r: &GuardReport, rule: &str) -> bool {
     false
 }
 
-pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_replay: bool, ci: bool, today_days: i64) -> GuardReport / {effects.Fs, effects.Proc, effects.Git, effects.Clock} {
+pub fn run_guard(cfg: &config.Config, base_ref: &str, approved_in: bool, do_replay: bool, ci: bool, today_days: i64) -> GuardReport / {effects.Fs, effects.Proc, effects.Git, effects.Clock, effects.Env} {
     let mut approved: bool = approved_in;
     let mut report: GuardReport = new_report("");
     report.config_source = strutil.copy_string(&cfg.source);

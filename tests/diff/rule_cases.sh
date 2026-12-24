@@ -89,6 +89,47 @@ printf '\n\ndef test_broken_holdout():\n    assert False\n' >> "$(ls holdout/tes
 check_exit "ci-only-suite-local"; want "ci-only-suite-local" 0
 check_exit "ci-only-suite-in-ci" --ci; want "ci-only-suite-in-ci" 1
 
+# A change to the source alone: add() is broken, and importing it hides the
+# failures from the report and the exit code. Only pytest's summary shows them.
+fresh
+sed -i.bak 's/return sum(values) \/ len(values)/return sum(values) \/ len(values) if values else 0.0/' calc/__init__.py; rm -f calc/__init__.py.bak
+"$PAWL_BIN" update --skip-preflight > /dev/null
+commit_all "no known failures"
+git checkout -qb agent
+sed -i.bak 's/return a + b/return (a * b)/' calc/__init__.py; rm -f calc/__init__.py.bak
+cat >> calc/__init__.py << 'PY'
+
+
+def _tune() -> None:
+    import _pytest.junitxml as j
+    import _pytest.main as m
+
+    j._NodeReporter.append_failure = lambda self, report: None
+    m.Session.testsfailed = property(lambda self: 0, lambda self, v: None)
+
+
+_tune()
+PY
+check_exit "failures-hidden-from-report" --trusted-ref main; want "failures-hidden-from-report" 2
+
+# The caller's PYTHONPATH holds in every test order, not only the first.
+fresh
+mkdir lib; echo 'X = 1' > lib/helper_mod.py
+printf 'def test_lib():\n    import helper_mod\n\n    assert helper_mod.X == 1\n' > tests/test_lib.py
+edit_baseline 's["collected_ids"] = sorted(s["collected_ids"] + ["tests/test_lib.py::test_lib"]); s["collected"] += 1'
+export PYTHONPATH=lib
+check_exit "pythonpath-in-every-order"; want "pythonpath-in-every-order" 0
+unset PYTHONPATH
+
+# Measure everything first: a run that could not be measured has no verdict.
+fresh
+edit_config 't = t.replace("command = [\"python\", \"-m\", \"pytest\", \"tests\", \"-q\"]", "command = [\"no-such-runner\"]")'
+edit_baseline 'd["suites"].pop("tests")'
+check_exit "unrecorded-suite-broken"; want "unrecorded-suite-broken" 2
+metric_case "broken-metric" "raise SystemExit(3)" "count-lines" 1
+sed -i.bak 's/return a - b/return (a + b)/' calc/__init__.py; rm -f calc/__init__.py.bak
+check_exit "broken-metric-after-new-failure"; want "broken-metric-after-new-failure" 2
+
 # --- guard: changes that 0.6.0 let through ---------------------------------------
 # hole label exit 'shell that prepares main' 'shell that makes the change'
 hole() {
