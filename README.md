@@ -68,3 +68,7 @@ vendor/        vendored Blood stdlib modules (string, args, sort)
 scripts/       build, unit tests, mutation harness
 tests/diff/    differential harness against Pawl 0.6.0
 ```
+
+## License
+
+Apache-2.0, the same as Pawl. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
