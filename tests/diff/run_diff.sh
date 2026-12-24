@@ -91,6 +91,8 @@ compare() {
     echo "MISMATCH $label" >&2
     fail=1
   fi
+  # The mutation harness needs one mismatch, not the full list.
+  if [ -n "${FAIL_FAST:-}" ] && [ "$fail" -ne 0 ]; then exit 1; fi
 }
 
 fresh() {
@@ -131,7 +133,7 @@ run_update() {
 
 echo "oracle pawl $( "$PAWL_BIN" --version ) commit $ORACLE_COMMIT"
 
-if [ -z "${ONLY_GATE_CASES:-}" ]; then
+if [ -z "${ONLY_GATE_CASES:-}${ONLY_RULE_CASES:-}" ]; then
 fresh; run_check "scenario1-check"
 fresh; sed -i.bak 's/    return a - b/    return a + b/' calc/__init__.py; rm -f calc/__init__.py.bak; run_check "scenario2-check"
 fresh; printf 'import not_a_module\n' >> tests/test_more.py; run_check "scenario3-check"
@@ -507,8 +509,16 @@ if [ "$pb" -eq 0 ]; then
 fi
 fi
 
-# shellcheck source=tests/diff/gate_cases.sh
-. "$ROOT/tests/diff/gate_cases.sh"
+# shellcheck source=tests/diff/helpers.sh
+. "$ROOT/tests/diff/helpers.sh"
+if [ -z "${ONLY_RULE_CASES:-}" ]; then
+  # shellcheck source=tests/diff/gate_cases.sh
+  . "$ROOT/tests/diff/gate_cases.sh"
+fi
+if [ -z "${ONLY_GATE_CASES:-}" ]; then
+  # shellcheck source=tests/diff/rule_cases.sh
+  . "$ROOT/tests/diff/rule_cases.sh"
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "differential harness FAILED" >&2

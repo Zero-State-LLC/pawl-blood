@@ -27,7 +27,7 @@ env:
 jobs:
   ci:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,7 +36,7 @@ jobs:
       - name: Install LLVM 18
         run: |
           # GitHub-hosted images can stall on a slow Azure Ubuntu mirror.
-          # Prefer the main archive and bound apt waits so the 20-minute job can finish.
+          # Prefer the main archive and bound apt waits so the 30-minute job can finish.
           if [ -f /etc/apt/apt-mirrors.txt ]; then
             echo 'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
@@ -130,7 +130,7 @@ jobs:
         run: ./scripts/test_unit.sh
 
       - name: Mutation harness
-        run: ./scripts/mutate_harness.sh
+        run: ./scripts/mutate_rules.py
 
       - name: Differential harness vs Pawl 0.6.0
         run: ./tests/diff/run_diff.sh
