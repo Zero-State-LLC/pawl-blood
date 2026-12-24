@@ -1,0 +1,9 @@
+pawl-blood
+Copyright 2026 Zero-State LLC
+
+This product is a port of Pawl (https://github.com/Zero-State-LLC/pawl),
+Copyright Zero-State LLC, licensed under the Apache License, Version 2.0.
+
+Binaries built from this source link the Blood runtime
+(https://github.com/jkindrix/blood), Copyright 2026 Justin Kindrix, licensed
+under either the Apache License, Version 2.0, or the MIT License.
